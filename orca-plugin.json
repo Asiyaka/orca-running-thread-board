@@ -1,0 +1,33 @@
+{
+  "manifestVersion": 2,
+  "id": "running-thread-board",
+  "name": "运行线程看板",
+  "version": "0.1.0",
+  "description": "实时分层看板：查看正在运行的 Orca Bot、会话与 Worker 及其嵌套关系，展示会话与 Worker 的 agent 和模型；任务结束后留板直到手动关闭。只读本地 Orca 数据。",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "board",
+        "title": "运行线程",
+        "icon": "activity",
+        "entry": "panel/index.html",
+        "ui": "html"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "workspace:write"
+    }
+  ]
+}

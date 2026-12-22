@@ -1,0 +1,779 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>运行线程看板 · 高保真原型</title>
+<style>
+  html, body { margin: 0; padding: 0; background: transparent; }
+  .rtb, .rtb * { box-sizing: border-box; }
+  .rtb {
+    color: var(--foreground, #171717);
+    font-family: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+  }
+  .rtb-head { display: flex; flex-direction: column; gap: 2px; margin-bottom: 10px; }
+  .rtb-title { font-size: 15px; font-weight: 650; letter-spacing: .005em; }
+  .rtb-desc { font-size: 12.5px; color: var(--muted-foreground, #737373); }
+  .rtb-desc b { color: var(--foreground, #171717); font-weight: 600; }
+
+  /* prototype controls (not part of the plugin UI) */
+  .proto-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .proto-label { font-size: 11px; color: var(--muted-foreground, #737373); letter-spacing: .02em; }
+  .proto-btn {
+    font: inherit; font-size: 12px; line-height: 1.2; padding: 4px 10px; border-radius: 8px;
+    border: 1px solid var(--border, #e5e5e5); background: var(--card, #fff); color: var(--foreground, #171717);
+    cursor: pointer; transition: background .12s ease;
+  }
+  .proto-btn:hover { background: var(--accent, #f4f4f5); color: var(--accent-foreground, #171717); }
+  .proto-btn:active { transform: translateY(.5px); }
+  .proto-check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted-foreground, #737373); cursor: pointer; user-select: none; }
+  .proto-check input { accent-color: var(--primary, #2563eb); margin: 0; }
+  .proto-spacer { flex: 1 1 auto; }
+  .proto-demo-tag { font-size: 10.5px; color: var(--muted-foreground, #737373); border: 1px dashed var(--border, #e5e5e5); border-radius: 999px; padding: 1px 8px; }
+
+  /* mock Orca window */
+  .mock-window {
+    position: relative; display: flex; flex-direction: column;
+    background: var(--background, #fff);
+    border: 1px solid var(--border, #e5e5e5);
+    border-radius: calc(var(--radius, 10px) + 4px);
+    padding: 16px;
+    box-shadow: 0 14px 36px -24px rgba(0, 0, 0, .35);
+    overflow: hidden;
+  }
+  .mock-top { display: flex; align-items: center; gap: 10px; margin-bottom: 12px; min-width: 0; }
+  .dots { display: flex; gap: 6px; flex: 0 0 auto; }
+  .dots i { width: 9px; height: 9px; border-radius: 50%; display: block; opacity: .85; }
+  .dots i:nth-child(1) { background: #ff5f57; }
+  .dots i:nth-child(2) { background: #febc2e; }
+  .dots i:nth-child(3) { background: #28c840; }
+  .mock-appname { font-size: 11.5px; color: var(--muted-foreground, #737373); font-weight: 500; }
+  .mock-sep { width: 1px; height: 11px; background: var(--border, #e5e5e5); }
+  .mock-tab { font-size: 11px; color: var(--muted-foreground, #737373); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+
+  .mock-body { display: flex; gap: 16px; align-items: stretch; min-width: 0; }
+  .mock-main {
+    flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 10px;
+    background: color-mix(in srgb, var(--muted, #f5f5f5) 55%, transparent);
+    border: 1px solid color-mix(in srgb, var(--border, #e5e5e5) 65%, transparent);
+    border-radius: var(--radius, 10px);
+    padding: 16px;
+    user-select: none;
+  }
+  .mm-title { font-size: 12.5px; font-weight: 600; color: var(--foreground, #171717); opacity: .78; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .mm-title span { color: var(--muted-foreground, #737373); font-weight: 400; }
+  .mm-sub { font-size: 11px; color: var(--muted-foreground, #737373); opacity: .8; margin-top: -4px; }
+  .mm-block { display: flex; flex-direction: column; gap: 7px; margin-top: 6px; }
+  .mm-line { height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--foreground, #171717) 9%, transparent); }
+  .mm-line.l1 { width: 82%; } .mm-line.l2 { width: 64%; } .mm-line.l3 { width: 74%; } .mm-line.l4 { width: 46%; }
+  .mm-code {
+    margin-top: 6px; border-radius: 8px; padding: 12px;
+    background: color-mix(in srgb, var(--background, #fff) 72%, transparent);
+    border: 1px solid color-mix(in srgb, var(--border, #e5e5e5) 70%, transparent);
+    display: flex; flex-direction: column; gap: 8px;
+  }
+  .mm-line.c1 { width: 58%; background: color-mix(in srgb, #3b82f6 22%, transparent); }
+  .mm-line.c2 { width: 76%; }
+  .mm-line.c3 { width: 68%; background: color-mix(in srgb, #22c55e 24%, transparent); }
+  .mm-line.c4 { width: 40%; }
+  .mm-line.c5 { width: 70%; }
+
+  /* the plugin panel */
+  .panel {
+    flex: 0 0 404px; width: 404px; min-width: 0;
+    display: flex; flex-direction: column;
+    background: var(--card, #fff);
+    border: 1px solid var(--border, #e5e5e5);
+    border-radius: var(--radius, 10px);
+    overflow: hidden;
+  }
+  .mock-window.wide .mock-main { display: none; }
+  .mock-window.wide .panel { flex: 1 1 auto; width: 100%; }
+
+  .p-head { padding: 11px 12px 9px; border-bottom: 1px solid var(--border, #e5e5e5); display: flex; flex-direction: column; gap: 7px; }
+  .p-title-row { display: flex; align-items: center; gap: 7px; min-width: 0; }
+  .p-activity { color: color-mix(in srgb, #3b82f6 78%, var(--foreground, #171717)); display: inline-flex; flex: 0 0 auto; }
+  .p-activity svg { width: 15px; height: 15px; display: block; }
+  .p-title { font-size: 13px; font-weight: 650; white-space: nowrap; }
+  .p-count { font-size: 11px; color: var(--muted-foreground, #737373); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+  .p-spacer { flex: 1 1 auto; }
+  .p-wait-chip {
+    font-size: 10.5px; font-weight: 500; white-space: nowrap;
+    padding: 2px 7px; border-radius: 999px;
+    background: color-mix(in srgb, #f59e0b 16%, transparent);
+    color: color-mix(in srgb, #d97706 78%, var(--foreground, #171717));
+  }
+  .p-iconbtn {
+    flex: 0 0 auto; width: 22px; height: 22px; padding: 0;
+    display: grid; place-items: center;
+    border: 0; border-radius: 6px; background: transparent; color: var(--muted-foreground, #737373); cursor: pointer;
+  }
+  .p-iconbtn:hover { background: var(--accent, #f4f4f5); color: var(--accent-foreground, #171717); }
+  .p-iconbtn svg { width: 14px; height: 14px; display: block; }
+  .p-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 11px; font-size: 10.5px; color: var(--muted-foreground, #737373); }
+  .lg { display: inline-flex; align-items: center; gap: 4px; white-space: nowrap; }
+  .lg i { width: 6px; height: 6px; border-radius: 50%; display: inline-block; }
+  .lg .d-run { background: #3b82f6; }
+  .lg .d-wait { background: #f59e0b; }
+  .lg .d-queue { background: #94a3b8; }
+  .lg .d-done { background: #22c55e; }
+
+  .tree { padding: 8px 8px 7px; display: flex; flex-direction: column; gap: 1px; flex: 1 1 auto; }
+  .node { min-width: 0; }
+  .row {
+    display: flex; align-items: flex-start; gap: 6px;
+    padding: 5px 6px; border-radius: 8px;
+    position: relative; min-width: 0;
+    transition: background .12s ease;
+  }
+  .row:hover { background: var(--accent, #f4f4f5); }
+  .row.is-wait { background: color-mix(in srgb, #f59e0b 5.5%, transparent); }
+  .row.is-wait:hover { background: color-mix(in srgb, #f59e0b 10%, transparent); }
+  .row.flash { animation: rowflash .95s ease-out; }
+  @keyframes rowflash {
+    0% { background: color-mix(in srgb, #3b82f6 24%, transparent); }
+    100% { background: transparent; }
+  }
+
+  .chev {
+    flex: 0 0 16px; width: 16px; height: 20px; padding: 0; margin-top: 1px;
+    display: grid; place-items: center;
+    border: 0; background: transparent; color: var(--muted-foreground, #737373); cursor: pointer;
+    border-radius: 4px; transition: transform .15s ease, background .12s ease;
+  }
+  .chev svg { width: 11px; height: 11px; display: block; }
+  .chev:hover { background: color-mix(in srgb, var(--foreground, #171717) 9%, transparent); color: var(--foreground, #171717); }
+  .chev-space { flex: 0 0 16px; width: 16px; }
+  .node.is-collapsed > .row .chev { transform: rotate(-90deg); }
+
+  .ico {
+    flex: 0 0 22px; width: 22px; height: 22px; margin-top: 1px;
+    display: grid; place-items: center; border-radius: 6px;
+    font-size: 10.5px; line-height: 1;
+  }
+  .ico svg { width: 14px; height: 14px; display: block; }
+  .ico.avatar { border-radius: 50%; color: #fff; font-weight: 650; background: var(--rtb-av, #4f46e5); letter-spacing: 0; }
+  .ico.ico-session { background: color-mix(in srgb, #3b82f6 12%, transparent); color: color-mix(in srgb, #3b82f6 72%, var(--foreground, #171717)); }
+  .ico.ico-worker { background: color-mix(in srgb, var(--muted, #f5f5f5) 88%, transparent); color: var(--muted-foreground, #737373); }
+  .ico.ico-pseudo { background: color-mix(in srgb, #64748b 13%, transparent); color: color-mix(in srgb, #64748b 80%, var(--foreground, #171717)); }
+  .ico.is-muted { background: color-mix(in srgb, var(--muted, #f5f5f5) 72%, transparent); color: var(--muted-foreground, #737373); }
+
+  .label { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding-top: 1px; }
+  .name {
+    font-size: 12.5px; line-height: 1.36; color: var(--foreground, #171717);
+    overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+    overflow-wrap: anywhere;
+  }
+  .node.kind-bot > .row .name { font-weight: 600; -webkit-line-clamp: 1; }
+  .node.kind-pseudo > .row .name { font-weight: 550; -webkit-line-clamp: 1; }
+  .node.is-done-node > .row .name { color: color-mix(in srgb, var(--foreground, #171717) 66%, var(--muted-foreground, #737373)); }
+  .kind-tag { font-weight: 500; color: var(--muted-foreground, #737373); }
+  .sub { font-size: 10.5px; line-height: 1.38; color: var(--muted-foreground, #737373); overflow-wrap: anywhere; }
+  .node.is-done-node > .row .sub { opacity: .82; }
+  .wait-note { color: color-mix(in srgb, #d97706 78%, var(--foreground, #171717)); font-weight: 500; }
+
+  .meta { flex: 0 0 auto; display: flex; flex-direction: column; align-items: flex-end; gap: 3px; padding-top: 1px; }
+  .meta-top { display: flex; align-items: center; gap: 5px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    font-size: 10px; line-height: 1.35; font-weight: 500;
+    padding: 1px 6px; border-radius: 999px; white-space: nowrap;
+    background: color-mix(in srgb, var(--muted, #f5f5f5) 82%, transparent);
+    color: var(--muted-foreground, #737373);
+  }
+  .pill i { width: 5px; height: 5px; border-radius: 50%; display: inline-block; }
+  .pill.run { background: color-mix(in srgb, #3b82f6 12%, transparent); color: color-mix(in srgb, #3b82f6 74%, var(--foreground, #171717)); }
+  .pill.run i { background: #3b82f6; animation: pulse 1.8s ease-in-out infinite; }
+  .pill.wait { background: color-mix(in srgb, #f59e0b 16%, transparent); color: color-mix(in srgb, #d97706 78%, var(--foreground, #171717)); }
+  .pill.wait i { background: #f59e0b; }
+  .pill.queue { background: color-mix(in srgb, #94a3b8 16%, transparent); color: color-mix(in srgb, #64748b 82%, var(--foreground, #171717)); }
+  .pill.queue i { background: #94a3b8; }
+  .pill.done { background: color-mix(in srgb, var(--muted, #f5f5f5) 72%, transparent); color: var(--muted-foreground, #737373); }
+  .pill.done i { background: #22c55e; }
+  @keyframes pulse {
+    0%, 100% { opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, #3b82f6 35%, transparent); }
+    50% { opacity: .65; box-shadow: 0 0 0 3px transparent; }
+  }
+  .time { font-size: 10px; color: var(--muted-foreground, #737373); font-variant-numeric: tabular-nums; font-family: var(--font-mono, ui-monospace, "SF Mono", Menlo, Consolas, monospace); letter-spacing: -.02em; white-space: nowrap; }
+
+  .actions { display: flex; align-items: center; gap: 4px; }
+  .btn {
+    font: inherit; font-size: 10.5px; line-height: 1.2; padding: 3px 6.5px; border-radius: 5px;
+    border: 1px solid var(--border, #e5e5e5); background: transparent; color: var(--muted-foreground, #737373);
+    cursor: pointer; white-space: nowrap; transition: background .12s ease, color .12s ease, border-color .12s ease;
+  }
+  .btn:hover, .btn:focus-visible { background: var(--accent, #f4f4f5); color: var(--accent-foreground, #171717); outline: none; }
+  .btn-close:hover, .btn-close:focus-visible {
+    color: var(--destructive, #dc2626);
+    border-color: color-mix(in srgb, var(--destructive, #dc2626) 38%, transparent);
+    background: color-mix(in srgb, var(--destructive, #dc2626) 8%, transparent);
+  }
+  .row:not(.is-done) .actions { opacity: 0; transition: opacity .12s ease; }
+  .row:not(.is-done):hover .actions,
+  .row:not(.is-done):focus-within .actions { opacity: 1; }
+  .row.is-done .actions { opacity: 1; }
+  .row.is-done { background: color-mix(in srgb, var(--muted, #f5f5f5) 32%, transparent); }
+  .row.is-done:hover { background: color-mix(in srgb, var(--muted, #f5f5f5) 55%, transparent); }
+
+  .children {
+    margin-left: 12px; padding-left: 11px;
+    border-left: 1px solid color-mix(in srgb, var(--border, #e5e5e5) 85%, transparent);
+    display: flex; flex-direction: column; gap: 1px;
+    padding-top: 1px; padding-bottom: 1px;
+  }
+  .node.is-collapsed > .children { display: none; }
+
+  .p-foot {
+    display: flex; align-items: center; gap: 6px;
+    padding: 7px 12px; border-top: 1px solid var(--border, #e5e5e5);
+    font-size: 10.5px; color: var(--muted-foreground, #737373);
+    background: color-mix(in srgb, var(--muted, #f5f5f5) 42%, transparent);
+  }
+  .p-foot svg { width: 12px; height: 12px; flex: 0 0 auto; display: block; }
+
+  .empty { padding: 40px 18px 44px; display: flex; flex-direction: column; align-items: center; gap: 5px; text-align: center; }
+  .empty svg { width: 34px; height: 34px; color: var(--muted-foreground, #737373); opacity: .55; margin-bottom: 4px; }
+  .empty-title { font-size: 13px; font-weight: 550; color: var(--foreground, #171717); }
+  .empty-sub { font-size: 11.5px; color: var(--muted-foreground, #737373); max-width: 240px; line-height: 1.6; }
+
+  .toast {
+    position: absolute; left: 50%; bottom: 28px; transform: translate(-50%, 6px);
+    max-width: 86%; padding: 6px 13px; border-radius: 999px;
+    background: var(--foreground, #171717); color: var(--background, #fff);
+    font-size: 11.5px; line-height: 1.4; text-align: center;
+    opacity: 0; pointer-events: none; z-index: 6;
+    box-shadow: 0 8px 22px -8px rgba(0, 0, 0, .35);
+    transition: opacity .18s ease, transform .18s ease;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .toast.show { opacity: 1; transform: translate(-50%, 0); }
+
+  .rtb-notes { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; margin-top: 14px; }
+  .note { background: var(--card, #fff); border: 1px solid var(--border, #e5e5e5); border-radius: var(--radius, 10px); padding: 12px 13px; }
+  .note h4 { margin: 0 0 6px; font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; color: var(--foreground, #171717); }
+  .note h4 i { width: 6px; height: 6px; border-radius: 50%; background: color-mix(in srgb, #3b82f6 75%, var(--foreground, #171717)); display: inline-block; }
+  .note ul { margin: 0; padding-left: 16px; font-size: 11.5px; color: var(--muted-foreground, #737373); line-height: 1.72; }
+  .note li { margin: 1px 0; }
+  .note li b { color: var(--foreground, #171717); font-weight: 550; }
+
+  @media (max-width: 640px) {
+    .mock-main { display: none; }
+    .panel { flex: 1 1 auto; width: 100%; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .pill.run i { animation: none; }
+    .row.flash { animation: none; }
+    .chev, .btn, .toast, .row { transition: none; }
+  }
+</style>
+</head>
+<body>
+<div class="rtb">
+  <div class="rtb-head">
+    <div class="rtb-title">运行线程看板 · 高保真原型</div>
+    <div class="rtb-desc">已确认规则：<b>Bot → 会话 → Worker（可递归子 Worker）</b>，只显示活跃任务；跑完的任务留在板上，右侧出现「查看 / 关闭」。下方为 Orca 侧栏插件的可交互原型。</div>
+  </div>
+
+  <div class="proto-bar">
+    <span class="proto-label">原型控制（非插件界面）</span>
+    <button class="proto-btn" id="btnFinish" type="button">模拟完成一个 Worker</button>
+    <button class="proto-btn" id="btnReset" type="button">重置</button>
+    <label class="proto-check"><input type="checkbox" id="chkWide"> 全宽看板</label>
+    <span class="proto-spacer"></span>
+    <span class="proto-demo-tag">演示数据 · 可点击交互</span>
+  </div>
+
+  <div class="mock-window" id="mockWindow">
+    <div class="mock-top">
+      <span class="dots"><i></i><i></i><i></i></span>
+      <span class="mock-appname">Orca</span>
+      <span class="mock-sep"></span>
+      <span class="mock-tab">web-app — DEMO-105 · Orca 系统管理员</span>
+    </div>
+    <div class="mock-body">
+      <div class="mock-main" aria-hidden="true">
+        <div class="mm-title">web-app <span>· 修复登录超时</span></div>
+        <div class="mm-sub">workspace · demo-project / alpha-1</div>
+        <div class="mm-block">
+          <div class="mm-line l1"></div>
+          <div class="mm-line l2"></div>
+          <div class="mm-line l3"></div>
+        </div>
+        <div class="mm-code">
+          <div class="mm-line c1"></div>
+          <div class="mm-line c2"></div>
+          <div class="mm-line c3"></div>
+          <div class="mm-line c4"></div>
+          <div class="mm-line c5"></div>
+        </div>
+        <div class="mm-block">
+          <div class="mm-line l4"></div>
+          <div class="mm-line l2"></div>
+        </div>
+      </div>
+      <section class="panel" id="panel" aria-label="运行线程"></section>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  </div>
+
+  <div class="rtb-notes">
+    <div class="note">
+      <h4><i></i>层级与范围</h4>
+      <ul>
+        <li>根节点是 <b>Bot</b>；其下是具体的 <b>会话</b>（Bot chat / <code>orcaSessionId</code>）；会话下是它启动的 <b>Worker</b>，子 Worker 继续递归。</li>
+        <li>非 Bot 的直接工作区收在一个可折叠伪根里，默认折叠。</li>
+        <li>Orca 内部子代理不进入这棵树。</li>
+      </ul>
+    </div>
+    <div class="note">
+      <h4><i></i>哪些节点会出现</h4>
+      <ul>
+        <li>活跃任务：<b>运行中 / 等你处理 / 排队中 / 启动中</b>。等你处理（<code>waiting</code>、<code>blocked</code>）仍然算任务在跑。</li>
+        <li>没有产生工作的空会话不显示。</li>
+        <li>已结束节点（Worker 完成或失败、会话完成且无活跃 Worker）留在板上直到关闭；首次打开不回填历史。</li>
+      </ul>
+    </div>
+    <div class="note">
+      <h4><i></i>查看与关闭</h4>
+      <ul>
+        <li>已结束节点右侧固定显示 <b>查看</b> 与 <b>关闭</b>；运行中节点悬停时出现「查看」。</li>
+        <li><b>查看</b>：在 Orca 中打开并聚焦对应 chat（Bot/会话）或 Worker 工作区/终端。</li>
+        <li><b>关闭</b>：只把该节点及其整棵已完成子树从看板隐藏，持久化、不影响 Orca 任务；同一对象再次活动时重新出现。</li>
+      </ul>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  var SVG = {
+    chat: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"><path d="M3 3.75h10A1.25 1.25 0 0 1 14.25 5v5A1.25 1.25 0 0 1 13 11.25h-5.6L4.25 13.5v-2.25H3A1.25 1.25 0 0 1 1.75 10V5A1.25 1.25 0 0 1 3 3.75Z"/></svg>',
+    term: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="m5.2 6.6 2 1.4-2 1.4M8.6 9.4h2.2"/></svg>',
+    folder: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"><path d="M2.2 4.5A1.5 1.5 0 0 1 3.7 3h2.6l1.4 1.5h4.6a1.5 1.5 0 0 1 1.5 1.5v5.5A1.5 1.5 0 0 1 12.3 13H3.7a1.5 1.5 0 0 1-1.5-1.5v-7Z"/></svg>',
+    chev: '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="m3 4.5 3 3 3-3"/></svg>',
+    activity: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M1.5 8.5h2.8l1.5-4.2 2.5 7.4 1.6-3.2h4.6"/></svg>',
+    collapse: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 6.2 8 3l3.5 3.2M4.5 9.8 8 13l3.5-3.2"/></svg>',
+    expand: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 3 8 6.2 11.5 3M4.5 13 8 9.8 11.5 13"/></svg>',
+    shield: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><path d="M8 2 3.2 3.8v3.7c0 2.8 2 4.9 4.8 6.5 2.8-1.6 4.8-3.7 4.8-6.5V3.8L8 2Z"/><path d="m6 7.9 1.5 1.4L10 6.5"/></svg>',
+    empty: '<svg viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="20" cy="20" r="13"/><path d="M13 20h4l2.2-5 3.2 10 2.2-5H27"/></svg>'
+  };
+
+  var T0 = Date.now();
+  function ago(sec) { return T0 - sec * 1000; }
+
+  function seed() {
+    return [
+      {
+        id: 'bot-admin', kind: 'bot', name: 'Orca系统管理员', initial: '管', avatarBg: '#4f46e5',
+        status: 'working',
+        children: [
+          {
+            id: 'sess-demo-105', kind: 'session',
+            name: '修复登录超时后未展示提示动画（DEMO-105）',
+            where: 'Home Chat', status: 'working', startedAt: ago(12 * 60 + 40),
+            children: [
+              {
+                id: 'w-d081', kind: 'worker', name: '编码 · r14 · d081',
+                agent: 'Codex · gpt-5.2-codex', status: 'working', startedAt: ago(7 * 60 + 12),
+                children: [
+                  {
+                    id: 'w-r15', kind: 'worker', name: '评审 · r15',
+                    agent: 'Codex · gpt-5.2-codex', status: 'working', startedAt: ago(2 * 60 + 3),
+                    children: []
+                  }
+                ]
+              },
+              {
+                id: 'w-smoke', kind: 'worker', name: 'SIT 冒烟 · r10',
+                agent: 'pi · deepseek-v4.1', status: 'queued', children: []
+              },
+              {
+                id: 'w-merge', kind: 'worker', name: '合入 release · r16',
+                agent: 'pi · deepseek-v4.1', status: 'waiting', startedAt: ago(1 * 60 + 20),
+                waitNote: '等待你批准发布到 SIT', children: []
+              }
+            ]
+          },
+          {
+            id: 'sess-demo-106', kind: 'session', name: 'DEMO-106-R2 代码评审',
+            where: '群聊 · 示例项目组 thread', status: 'done', durationSec: 18 * 60,
+            children: [
+              { id: 'w-rev-be', kind: 'worker', name: '评审 · 后端', agent: 'Claude Code · sonnet-4.5', status: 'done', durationSec: 11 * 60, children: [] },
+              { id: 'w-rev-fe', kind: 'worker', name: '评审 · 前端', agent: 'pi · glm-5', status: 'done', durationSec: 6 * 60, children: [] }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'bot-qa', kind: 'bot', name: '测试工程师', initial: '测', avatarBg: '#0f766e',
+        status: 'done', durationSec: 24 * 60, collapsed: true,
+        children: [
+          {
+            id: 'sess-qa', kind: 'session', name: 'DEMO-107 独立验收',
+            where: '私聊', status: 'done', durationSec: 24 * 60,
+            children: [
+              { id: 'w-qa', kind: 'worker', name: 'SIT 独立验收 · r8', agent: 'Codex · gpt-5.2-codex', status: 'done', durationSec: 20 * 60, children: [] }
+            ]
+          }
+        ]
+      },
+      {
+        id: 'ws-root', kind: 'pseudo', name: '直接工作区（非 Bot）', status: 'working', collapsed: true,
+        children: [
+          {
+            id: 'sess-ws', kind: 'session', name: 'web-app · 排查支付回调',
+            where: 'workspace · web-app', status: 'working', startedAt: ago(4 * 60 + 5),
+            children: [
+              { id: 'w-ws', kind: 'worker', name: '复现与定位 · 支付回调', agent: 'Claude Code · sonnet-4.5', status: 'working', startedAt: ago(3 * 60 + 12), children: [] }
+            ]
+          }
+        ]
+      }
+    ];
+  }
+
+  var tree = seed();
+  var toastTimer = null;
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function fmtElapsed(ms) {
+    var s = Math.max(0, Math.floor(ms / 1000));
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+    function p(n) { return n < 10 ? '0' + n : '' + n; }
+    return h > 0 ? h + ':' + p(m) + ':' + p(sec) : p(m) + ':' + p(sec);
+  }
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(sec));
+    if (sec >= 3600) return Math.floor(sec / 3600) + 'h ' + Math.round((sec % 3600) / 60) + 'm';
+    if (sec >= 60) { var m = Math.floor(sec / 60), s = sec % 60; return s ? m + 'm ' + s + 's' : m + 'm'; }
+    return sec + 's';
+  }
+  function short(s, n) { s = String(s); return s.length > n ? s.slice(0, n) + '…' : s; }
+
+  function walk(node, fn) {
+    fn(node);
+    (node.children || []).forEach(function (c) { walk(c, fn); });
+  }
+  function findPath(id, list, trail) {
+    list = list || tree; trail = trail || [];
+    for (var i = 0; i < list.length; i++) {
+      var n = list[i];
+      var path = trail.concat([n]);
+      if (n.id === id) return path;
+      if (n.children && n.children.length) {
+        var r = findPath(id, n.children, path);
+        if (r) return r;
+      }
+    }
+    return null;
+  }
+  function count(node) {
+    var out = { liveSessions: 0, runningWorkers: 0, queuedWorkers: 0, waiting: 0 };
+    walk(node, function (n) {
+      if (n.kind === 'session' && n.status !== 'done') out.liveSessions++;
+      if (n.kind === 'worker') {
+        if (n.status === 'queued') out.queuedWorkers++;
+        else if (n.status !== 'done') out.runningWorkers++;
+      }
+      if (n.status === 'waiting' || n.status === 'blocked') out.waiting++;
+    });
+    return out;
+  }
+  function totalStats() {
+    var out = { liveSessions: 0, runningWorkers: 0, queuedWorkers: 0, waiting: 0 };
+    tree.forEach(function (n) {
+      var c = count(n);
+      out.liveSessions += c.liveSessions; out.runningWorkers += c.runningWorkers;
+      out.queuedWorkers += c.queuedWorkers; out.waiting += c.waiting;
+    });
+    return out;
+  }
+
+  function pill(status) {
+    if (status === 'working') return '<span class="pill run"><i></i>运行中</span>';
+    if (status === 'waiting' || status === 'blocked') return '<span class="pill wait"><i></i>等你处理</span>';
+    if (status === 'queued') return '<span class="pill queue"><i></i>排队中</span>';
+    if (status === 'done') return '<span class="pill done"><i></i>已完成</span>';
+    return '<span class="pill"><i></i>' + esc(status) + '</span>';
+  }
+
+  function icon(node) {
+    if (node.kind === 'bot') {
+      return '<span class="ico avatar" style="--rtb-av:' + esc(node.avatarBg || '#4f46e5') + '">' + esc(node.initial || node.name.slice(0, 1)) + '</span>';
+    }
+    if (node.kind === 'pseudo') return '<span class="ico ico-pseudo">' + SVG.folder + '</span>';
+    if (node.kind === 'session') return '<span class="ico ico-session' + (node.status === 'done' ? ' is-muted' : '') + '">' + SVG.chat + '</span>';
+    return '<span class="ico ico-worker' + (node.status === 'done' ? ' is-muted' : '') + '">' + SVG.term + '</span>';
+  }
+
+  function subHtml(node) {
+    if (node.kind === 'bot') {
+      var s = count(node);
+      return 'Bot · ' + (s.liveSessions > 0 ? s.liveSessions + ' 个会话在跑' : '全部会话已完成');
+    }
+    if (node.kind === 'session') return '会话 · ' + esc(node.where || '');
+    if (node.kind === 'worker') {
+      var t = 'Worker · ' + esc(node.agent || '');
+      if (node.waitNote) t += ' · <span class="wait-note">' + esc(node.waitNote) + '</span>';
+      return t;
+    }
+    if (node.kind === 'pseudo') {
+      var ps = count(node);
+      return ps.liveSessions > 0 ? ps.liveSessions + ' 个会话在跑 · 普通 workspace 会话' : '全部会话已完成';
+    }
+    return '';
+  }
+
+  function nodeHtml(node) {
+    var kids = node.children || [];
+    var hasKids = kids.length > 0;
+    var collapsed = !!node.collapsed;
+    var done = node.status === 'done';
+    var isWait = node.status === 'waiting' || node.status === 'blocked';
+
+    var chev = hasKids
+      ? '<button class="chev" type="button" data-toggle="' + esc(node.id) + '" aria-label="' + (collapsed ? '展开' : '折叠') + '">' + SVG.chev + '</button>'
+      : '<span class="chev-space"></span>';
+
+    var timeHtml = '';
+    if (done) {
+      if (node.durationSec != null) timeHtml = '<span class="time">耗时 ' + fmtDur(node.durationSec) + '</span>';
+    } else if (node.startedAt && node.status !== 'queued') {
+      timeHtml = '<span class="time" data-start="' + node.startedAt + '">' + fmtElapsed(Date.now() - node.startedAt) + '</span>';
+    }
+
+    var actions = '';
+    if (node.kind !== 'pseudo') {
+      var viewBtn = '<button class="btn btn-view" type="button" data-action="view" data-id="' + esc(node.id) + '">查看</button>';
+      var closeBtn = done ? '<button class="btn btn-close" type="button" data-action="close" data-id="' + esc(node.id) + '">关闭</button>' : '';
+      actions = '<div class="actions">' + viewBtn + closeBtn + '</div>';
+    }
+
+    var rowCls = 'row' + (done ? ' is-done' : '') + (isWait ? ' is-wait' : '');
+    var nodeCls = 'node kind-' + node.kind + (collapsed ? ' is-collapsed' : '') + (done ? ' is-done-node' : '');
+    var kidsHtml = hasKids ? '<div class="children" role="group">' + kids.map(nodeHtml).join('') + '</div>' : '';
+
+    return '<div class="' + nodeCls + '" data-id="' + esc(node.id) + '" role="treeitem">' +
+      '<div class="' + rowCls + '" data-row="' + esc(node.id) + '">' +
+        chev + icon(node) +
+        '<div class="label"><div class="name" title="' + esc(node.name) + '">' + esc(node.name) + '</div><div class="sub">' + subHtml(node) + '</div></div>' +
+        '<div class="meta"><div class="meta-top">' + pill(node.status) + timeHtml + '</div>' + actions + '</div>' +
+      '</div>' + kidsHtml + '</div>';
+  }
+
+  function headHtml(stats) {
+    var countTxt = stats.liveSessions + ' 会话 · ' + stats.runningWorkers + ' Worker 在跑';
+    if (stats.queuedWorkers > 0) countTxt += ' · ' + stats.queuedWorkers + ' 排队';
+    var waitChip = stats.waiting > 0 ? '<span class="p-wait-chip">' + stats.waiting + ' 个等你处理</span>' : '';
+    var anyExpanded = false;
+    tree.forEach(function (root) {
+      walk(root, function (n) { if (n.children && n.children.length && !n.collapsed) anyExpanded = true; });
+    });
+    return '<div class="p-head">' +
+      '<div class="p-title-row">' +
+        '<span class="p-activity">' + SVG.activity + '</span>' +
+        '<span class="p-title">运行线程</span>' +
+        '<span class="p-count">' + esc(countTxt) + '</span>' +
+        '<span class="p-spacer"></span>' + waitChip +
+        '<button class="p-iconbtn" type="button" data-stub="collapseAll" title="' + (anyExpanded ? '全部折叠' : '全部展开') + '" aria-label="' + (anyExpanded ? '全部折叠' : '全部展开') + '">' + (anyExpanded ? SVG.collapse : SVG.expand) + '</button>' +
+      '</div>' +
+      '<div class="p-legend">' +
+        '<span class="lg"><i class="d-run"></i>运行中</span>' +
+        '<span class="lg"><i class="d-wait"></i>等你处理</span>' +
+        '<span class="lg"><i class="d-queue"></i>排队中</span>' +
+        '<span class="lg"><i class="d-done"></i>已完成（留板直到关闭）</span>' +
+      '</div>' +
+    '</div>';
+  }
+
+  function footHtml() {
+    return '<div class="p-foot">' + SVG.shield + '<span>只读 · 关闭只隐藏看板节点，不影响 Orca 真实任务</span></div>';
+  }
+
+  function emptyHtml() {
+    return '<div class="empty">' + SVG.empty +
+      '<div class="empty-title">当前没有在运行的线程</div>' +
+      '<div class="empty-sub">新的 Bot 会话或 Worker 启动后会自动出现在这里。</div>' +
+      '</div>';
+  }
+
+  function render() {
+    var panel = document.getElementById('panel');
+    if (!panel) return;
+    var stats = totalStats();
+    var body = tree.length ? tree.map(nodeHtml).join('') : emptyHtml();
+    panel.innerHTML = headHtml(stats) + '<div class="tree" role="tree" aria-label="运行线程树">' + body + '</div>' + footHtml();
+  }
+
+  function showToast(msg) {
+    var el = document.getElementById('toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2600);
+  }
+
+  function settle(node) {
+    if (!node.children || !node.children.length) return;
+    node.children.forEach(settle);
+    if (node.kind === 'session' || node.kind === 'bot') {
+      var allDone = node.children.every(function (c) { return c.status === 'done'; });
+      if (allDone) {
+        if (node.status !== 'done') {
+          node.status = 'done';
+          if (node.durationSec == null && node.startedAt) node.durationSec = Math.round((Date.now() - node.startedAt) / 1000);
+        }
+      } else if (node.status === 'done') {
+        node.status = 'working';
+      }
+    }
+    if (node.kind === 'pseudo') {
+      var done2 = node.children.every(function (c) { return c.status === 'done'; });
+      node.status = done2 ? 'done' : 'working';
+    }
+  }
+
+  // Post-order: finish a leaf-most active worker first.
+  function finishNextWorker(node) {
+    if (node.children) {
+      for (var i = 0; i < node.children.length; i++) {
+        var r = finishNextWorker(node.children[i]);
+        if (r) return r;
+      }
+    }
+    if (node.kind === 'worker' && node.status !== 'done') {
+      node.status = 'done';
+      delete node.waitNote;
+      node.durationSec = node.startedAt ? Math.round((Date.now() - node.startedAt) / 1000) : Math.round(20 + Math.random() * 60);
+      return node;
+    }
+    return null;
+  }
+
+  function prune(list) {
+    for (var i = list.length - 1; i >= 0; i--) {
+      var n = list[i];
+      if (n.children && n.children.length) prune(n.children);
+      if ((n.kind === 'bot' || n.kind === 'pseudo') && (!n.children || !n.children.length)) list.splice(i, 1);
+    }
+  }
+
+  function setCollapsedAll(list, value) {
+    list.forEach(function (n) {
+      if (n.children && n.children.length) { n.collapsed = value; setCollapsedAll(n.children, value); }
+    });
+  }
+
+  function viewNode(id) {
+    var path = findPath(id);
+    if (!path) return;
+    for (var i = 0; i < path.length - 1; i++) {
+      if (path[i].children && path[i].children.length) path[i].collapsed = false;
+    }
+    render();
+    var row = document.querySelector('.row[data-row="' + id + '"]');
+    if (row) {
+      row.classList.add('flash');
+      setTimeout(function () { row.classList.remove('flash'); }, 980);
+    }
+    var node = path[path.length - 1];
+    var label;
+    if (node.kind === 'bot') label = 'Bot · ' + node.name;
+    else if (node.kind === 'session') label = '会话 · ' + short(node.name, 22);
+    else label = 'Worker 工作区 · ' + short(node.name, 20);
+    showToast('已在 Orca 中打开：' + label);
+  }
+
+  function closeNode(id) {
+    var path = findPath(id);
+    if (!path) return;
+    var node = path[path.length - 1];
+    if (node.status !== 'done') return;
+    var parent = path.length > 1 ? path[path.length - 2] : null;
+    if (parent) parent.children = parent.children.filter(function (c) { return c.id !== id; });
+    else tree = tree.filter(function (n) { return n.id !== id; });
+    prune(tree);
+    render();
+    showToast('已从看板隐藏（不影响 Orca 真实任务）');
+  }
+
+  function bind() {
+    var panel = document.getElementById('panel');
+    if (!panel) return;
+
+    panel.addEventListener('click', function (e) {
+      var t = e.target.closest('[data-toggle],[data-action],[data-stub]');
+      if (!t) return;
+      if (t.dataset.stub === 'collapseAll') {
+        var anyExpanded = false;
+        tree.forEach(function (root) {
+          walk(root, function (n) { if (n.children && n.children.length && !n.collapsed) anyExpanded = true; });
+        });
+        tree.forEach(function (root) { if (root.children && root.children.length) root.collapsed = anyExpanded; setCollapsedAll(root.children || [], anyExpanded); });
+        render();
+        return;
+      }
+      if (t.dataset.toggle) {
+        var p = findPath(t.dataset.toggle);
+        if (!p) return;
+        var node = p[p.length - 1];
+        if (node.children && node.children.length) { node.collapsed = !node.collapsed; render(); }
+        return;
+      }
+      var act = t.dataset.action, id = t.dataset.id;
+      if (act === 'view') viewNode(id);
+      else if (act === 'close') closeNode(id);
+    });
+
+    var btnFinish = document.getElementById('btnFinish');
+    if (btnFinish) btnFinish.addEventListener('click', function () {
+      var finished = null;
+      for (var i = 0; i < tree.length && !finished; i++) finished = finishNextWorker(tree[i]);
+      if (!finished) { showToast('演示数据里已没有进行中的 Worker 了，点「重置」可重来'); return; }
+      tree.forEach(settle);
+      render();
+      showToast('模拟：' + finished.name + ' 已完成，已留在板上并出现「查看 / 关闭」');
+    });
+
+    var btnReset = document.getElementById('btnReset');
+    if (btnReset) btnReset.addEventListener('click', function () {
+      tree = seed();
+      render();
+      showToast('原型已重置');
+    });
+
+    var chkWide = document.getElementById('chkWide');
+    if (chkWide) chkWide.addEventListener('change', function () {
+      var win = document.getElementById('mockWindow');
+      if (win) win.classList.toggle('wide', chkWide.checked);
+    });
+
+    setInterval(function () {
+      var els = document.querySelectorAll('.time[data-start]');
+      for (var i = 0; i < els.length; i++) {
+        els[i].textContent = fmtElapsed(Date.now() - Number(els[i].dataset.start));
+      }
+    }, 1000);
+  }
+
+  render();
+  bind();
+
+  if (document.fonts && document.fonts.ready) {
+    document.fonts.ready.then(function () {});
+  }
+})();
+</script>
+</body>
+</html>
