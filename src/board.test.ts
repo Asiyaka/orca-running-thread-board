@@ -1,16 +1,20 @@
 // Pure board lifecycle tests: seeding, transitions, dismissal, persistence shapes.
 import { assert, test } from 'orca/testing'
 import {
+  MAX_STORAGE_VALUE_BYTES,
   MAX_TOMBSTONE_AGE_MS,
   buildSnapshot,
   createEmptyState,
   dismissNode,
+  fitStateToStorageBudget,
   loadState,
   reconcile,
+  serializeStateForStorage,
+  storageValueBytes,
   workerHints,
 } from './board.ts'
 import type { Observation } from './collector.ts'
-import { makeObservation, observedBot, observedHiddenSession, observedSession, observedWorker } from './fixtures.ts'
+import { buildOversizedBoardState, makeObservation, observedBot, observedHiddenSession, observedSession, observedWorker, storedNode } from './fixtures.ts'
 import type { BoardSnapshot, BoardViewNode } from './protocol.ts'
 
 function findNode(snapshot: BoardSnapshot, id: string): BoardViewNode | null {
@@ -1394,4 +1398,145 @@ test('hidden done observations never create nodes or alter non-dismissed tracked
   assert.equal(state.nodes['session:sess-active'].active, true)
   assert.equal(state.nodes['session:sess-active'].activityAt, base + 2_000)
   assert.equal(findNode(buildSnapshot(state, base + 4_000), 'session:sess-active').status, 'working')
+})
+
+test('compact storage serialization round-trips baselines, waitItem and activity timestamps', () => {
+  const base = 59_000_000
+  let state = reconcile(createEmptyState(0), makeObservation({
+    bots: [observedBot()],
+    sessions: [
+      observedSession('sess-live', { createdAt: base - 50_000, activityAt: base - 10_000 }),
+      observedSession('sess-done', { createdAt: base - 40_000, activityAt: base - 9_000 }),
+      observedSession('sess-wait', {
+        createdAt: base - 30_000, status: 'waiting_external',
+        waitNote: '等待中 Item #222 · 租约', waitItem: { botId: 'bot-dev', number: 222 },
+        activityAt: base - 8_000,
+      }),
+    ],
+    workers: [observedWorker('w1', { startedAt: base - 45_000, createdAt: base - 45_000, creatorSessionId: 'sess-live' })],
+  }), base).state
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()],
+    sessions: [
+      observedSession('sess-live', { createdAt: base - 50_000, activityAt: base - 10_000 }),
+      observedSession('sess-wait', {
+        createdAt: base - 30_000, status: 'waiting_external',
+        waitNote: '等待中 Item #222 · 租约', waitItem: { botId: 'bot-dev', number: 222 },
+        activityAt: base - 8_000,
+      }),
+    ],
+    workers: [observedWorker('w1', { startedAt: base - 45_000, createdAt: base - 45_000, creatorSessionId: 'sess-live' })],
+  }), base + 1_000).state
+  state = dismissNode(state, 'session:sess-done', base + 2_000).state
+
+  const compact = serializeStateForStorage(state)
+  const compactNodes = compact.nodes as Record<string, Record<string, unknown>>
+  const compactDismissed = compact.dismissed as Record<string, Record<string, unknown>>
+  // Default/null/false fields and derivable ids are omitted in compact form.
+  assert.ok(!('id' in compactNodes['session:sess-live']))
+  assert.ok(!('orcaSessionId' in compactNodes['session:sess-live']))
+  assert.ok(!('dispatchId' in compactNodes['worker:w1']))
+  assert.ok(!('waitItem' in compactNodes['session:sess-live']))
+  assert.ok(!('parentId' in compactNodes['bot:bot-dev']))
+  assert.ok(!('active' in compactNodes['session:sess-done']))
+  assert.deepEqual(compactNodes['session:sess-wait'].waitItem, { botId: 'bot-dev', number: 222 })
+  assert.equal(compactNodes['session:sess-wait'].activityAt, base - 8_000)
+  assert.deepEqual(compactDismissed['session:sess-done'], {
+    at: base + 2_000, status: 'done', activityAt: base - 9_000,
+  })
+  assert.ok(storageValueBytes(compact) < storageValueBytes(state))
+
+  // Compact state loads back to identical normalized state and behavior.
+  const loaded = loadState(JSON.parse(JSON.stringify(compact)), base + 3_000)
+  assert.deepEqual(loaded, state)
+  assert.ok(buildSnapshot(loaded, base + 3_000).roots.some((root) => root.id === 'bot:bot-dev'))
+
+  // Old verbose state remains loadable.
+  const legacyVerbose = JSON.parse(JSON.stringify(state))
+  assert.deepEqual(loadState(legacyVerbose, base + 3_000), state)
+})
+
+test('oversized state fits storage budget by evicting oldest finished data and stale tombstones while keeping live nodes', () => {
+  const now = 60_000_000
+  const state = buildOversizedBoardState(now)
+  assert.ok(storageValueBytes(serializeStateForStorage(state)) > MAX_STORAGE_VALUE_BYTES)
+
+  const fitted = fitStateToStorageBudget(state, now)
+  assert.ok(fitted.bytes <= MAX_STORAGE_VALUE_BYTES)
+  assert.equal(storageValueBytes(fitted.value), fitted.bytes)
+  assert.ok(fitted.evicted.length > 0)
+  assert.ok(fitted.prunedTombstones >= 1)
+  assert.equal(fitted.trimmed, false)
+
+  // Active/waiting/queued nodes and protected dismissals survive untouched.
+  for (const id of ['bot:bot-dev', 'session:active-sess', 'worker:active-w', 'session:wait-sess', 'session:hidden-active']) {
+    assert.ok(fitted.state.nodes[id], `expected ${id} preserved`)
+  }
+  assert.deepEqual(fitted.state.dismissed['session:hidden-active'], {
+    at: now - 20_000_000 - 1_000, status: 'working', activityAt: now - 20_000_000 - 2_000,
+  })
+  assert.equal(fitted.state.nodes['session:wait-sess'].status, 'waiting_external')
+  assert.deepEqual(fitted.state.nodes['session:wait-sess'].waitItem, { botId: 'bot-dev', number: 222 })
+
+  // Stale tombstone/node pruned; newest hidden done tombstone kept; oldest done data evicted.
+  assert.equal(fitted.state.nodes['session:stale-done'], undefined)
+  assert.equal(fitted.state.dismissed['session:stale-done'], undefined)
+  assert.ok(fitted.state.nodes['session:hidden-done'])
+  assert.deepEqual(fitted.state.dismissed['session:hidden-done'], {
+    at: now - 20_000_000 + 950_000, status: 'done', activityAt: now - 20_000_000 + 900_000,
+  })
+  assert.equal(fitted.state.nodes['session:done-000'], undefined)
+  assert.equal(fitted.state.nodes['worker:done-w-000'], undefined)
+  assert.ok(fitted.evicted.includes('session:done-000') || fitted.evicted.includes('worker:done-w-000'))
+  assert.ok(fitted.state.nodes['session:done-159'], 'newest finished node retained')
+
+  // Root order anchor is recomputed from remaining descendants after oldest eviction.
+  const root = fitted.state.nodes['bot:bot-dev']
+  assert.ok(root)
+  const snapshot = buildSnapshot(fitted.state, now)
+  assert.ok(snapshot.roots.some((entry) => entry.id === 'bot:bot-dev'))
+
+  // Persisted compact shape loads cleanly and preserves live nodes.
+  const persisted = JSON.parse(JSON.stringify(fitted.value))
+  assert.ok(storageValueBytes(persisted) <= MAX_STORAGE_VALUE_BYTES)
+  const reloaded = loadState(persisted, now)
+  assert.ok(reloaded.nodes['session:active-sess'])
+  assert.ok(reloaded.nodes['session:hidden-active'])
+  assert.ok(reloaded.dismissed['session:hidden-active'])
+  assert.ok(reloaded.nodes['worker:active-w'])
+  assert.equal(reloaded.nodes['session:done-000'], undefined)
+})
+
+test('pathological oversized live-only state is trimmed below budget while keeping live nodes', () => {
+  const now = 61_000_000
+  const nodes: Record<string, ReturnType<typeof storedNode>> = {
+    'bot:bot-dev': storedNode('bot:bot-dev', {
+      kind: 'bot', name: '开发工程师', status: 'working', active: true,
+      botId: 'bot-dev', botName: '开发工程师', createdAt: now - 1_000_000, firstSeenAt: now - 1_000_000,
+    }),
+  }
+  for (let i = 0; i < 80; i += 1) {
+    const tag = String(i).padStart(3, '0')
+    const sid = `session:live-${tag}`
+    nodes[sid] = storedNode(sid, {
+      parentId: 'bot:bot-dev', status: 'working', active: true,
+      name: `活跃会话 ${tag} ${'n'.repeat(5_000)}`,
+      where: `workspace · ${'w'.repeat(5_000)}`,
+      agentLabel: `pi · ${'m'.repeat(2_000)}`,
+      taskTitle: `任务 ${'t'.repeat(5_000)}`,
+      botId: 'bot-dev', botName: '开发工程师', chatId: `chat-${tag}`,
+      orcaSessionId: `live-${tag}`, worktreeId: 'wt-active',
+      createdAt: now - 100_000 + i, startedAt: now - 100_000 + i, firstSeenAt: now - 100_000 + i,
+    })
+  }
+  const state = { version: 1, nodes, dismissed: {}, updatedAt: now }
+  assert.ok(storageValueBytes(serializeStateForStorage(state)) > 500_000)
+  const fitted = fitStateToStorageBudget(state, now)
+  assert.ok(fitted.bytes <= MAX_STORAGE_VALUE_BYTES)
+  assert.equal(fitted.trimmed, true)
+  assert.equal(Object.keys(fitted.state.nodes).length, 81)
+  const reloaded = loadState(JSON.parse(JSON.stringify(fitted.value)), now)
+  assert.equal(Object.keys(reloaded.nodes).length, 81)
+  assert.ok(reloaded.nodes['session:live-000'])
+  assert.equal(reloaded.nodes['session:live-000'].status, 'working')
 })

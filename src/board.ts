@@ -21,6 +21,8 @@ export const STATE_VERSION = 1
 export const MAX_TOMBSTONE_AGE_MS = 30 * 24 * 60 * 60 * 1000
 export const MAX_FINISHED_NODES = 200
 export const MAX_STORED_NODES = 500
+/** Hard UTF-8 JSON byte budget for the persisted storage value (Orca cap is 262144). */
+export const MAX_STORAGE_VALUE_BYTES = 200_000
 export const PSEUDO_ROOT_ID = 'pseudo:workspaces'
 
 export type StoredNode = {
@@ -108,12 +110,25 @@ function normalizeWaitItem(value: unknown): WaitItemTarget | null {
   return { botId, number }
 }
 
-function normalizeStoredNode(raw: unknown, fallbackNow: number): StoredNode | null {
+function normalizeStoredNode(raw: unknown, fallbackNow: number, key?: string): StoredNode | null {
   if (!raw || typeof raw !== 'object') return null
   const value = raw as Record<string, unknown>
-  const id = nullableString(value.id)
+  const id = nullableString(value.id) ?? nullableString(key)
   const kind = value.kind as NodeKind
   if (!id || !KINDS.has(kind)) return null
+  const hasField = (field: string): boolean => Object.prototype.hasOwnProperty.call(value, field)
+  let orcaSessionId = nullableString(value.orcaSessionId)
+  if (!hasField('orcaSessionId') && kind === 'session' && id.startsWith('session:')) {
+    orcaSessionId = nullableString(id.slice('session:'.length))
+  }
+  let dispatchId = nullableString(value.dispatchId)
+  if (!hasField('dispatchId') && kind === 'worker' && id.startsWith('worker:')) {
+    dispatchId = nullableString(id.slice('worker:'.length))
+  }
+  let botId = nullableString(value.botId)
+  if (!hasField('botId') && kind === 'bot' && id.startsWith('bot:')) {
+    botId = nullableString(id.slice('bot:'.length))
+  }
   const status = STATUSES.has(value.status as NodeStatus) ? (value.status as NodeStatus) : 'done'
   const firstSeenAt = typeof value.firstSeenAt === 'number' && Number.isFinite(value.firstSeenAt)
     ? value.firstSeenAt
@@ -143,14 +158,14 @@ function normalizeStoredNode(raw: unknown, fallbackNow: number): StoredNode | nu
     durationSec: typeof value.durationSec === 'number' && Number.isFinite(value.durationSec) ? value.durationSec : null,
     firstSeenAt,
     active: value.active === true,
-    botId: nullableString(value.botId),
+    botId,
     botName: nullableString(value.botName),
     chatId: nullableString(value.chatId),
     chatHome: value.chatHome === true,
-    orcaSessionId: nullableString(value.orcaSessionId),
+    orcaSessionId,
     worktreeId: nullableString(value.worktreeId),
     terminalId: nullableString(value.terminalId),
-    dispatchId: nullableString(value.dispatchId),
+    dispatchId,
     taskId: nullableString(value.taskId),
     runId: nullableString(value.runId),
     taskTitle: nullableString(value.taskTitle),
@@ -171,6 +186,79 @@ function inferLegacyDismissedStatus(node: StoredNode | undefined, at: number): N
   return node.status
 }
 
+function serializeNodeForStorage(node: StoredNode, key: string): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    kind: node.kind,
+    status: node.status,
+  }
+  if (node.id !== key) out.id = node.id
+  if (node.name) out.name = node.name
+  if (node.parentId) out.parentId = node.parentId
+  if (node.waitNote) out.waitNote = node.waitNote
+  if (node.waitItem) out.waitItem = { botId: node.waitItem.botId, number: node.waitItem.number }
+  if (node.where) out.where = node.where
+  if (node.agentLabel) out.agentLabel = node.agentLabel
+  const startedAtUsable = typeof node.startedAt === 'number' && Number.isFinite(node.startedAt) && node.startedAt > 0
+  const canOmitCreatedAt = (startedAtUsable && node.createdAt === node.startedAt)
+    || (!startedAtUsable && node.createdAt === node.firstSeenAt)
+  if (!canOmitCreatedAt) out.createdAt = node.createdAt
+  if (node.activityAt != null) out.activityAt = node.activityAt
+  if (node.startedAt != null) out.startedAt = node.startedAt
+  if (node.finishedAt != null) out.finishedAt = node.finishedAt
+  if (node.durationSec != null) out.durationSec = node.durationSec
+  out.firstSeenAt = node.firstSeenAt
+  if (node.active) out.active = true
+  const botIdDerived = node.kind === 'bot' && node.botId && node.id === `bot:${node.botId}`
+  if (node.botId && !botIdDerived) out.botId = node.botId
+  if (node.botName) out.botName = node.botName
+  if (node.chatId) out.chatId = node.chatId
+  if (node.chatHome) out.chatHome = true
+  const sessionIdDerived = node.kind === 'session' && node.orcaSessionId
+    && node.id === `session:${node.orcaSessionId}`
+  if (node.orcaSessionId && !sessionIdDerived) out.orcaSessionId = node.orcaSessionId
+  if (node.worktreeId) out.worktreeId = node.worktreeId
+  if (node.terminalId) out.terminalId = node.terminalId
+  const dispatchIdDerived = node.kind === 'worker' && node.dispatchId
+    && node.id === `worker:${node.dispatchId}`
+  if (node.dispatchId && !dispatchIdDerived) out.dispatchId = node.dispatchId
+  if (node.taskId) out.taskId = node.taskId
+  if (node.runId) out.runId = node.runId
+  if (node.taskTitle) out.taskTitle = node.taskTitle
+  if (node.creatorSessionId) out.creatorSessionId = node.creatorSessionId
+  if (node.creatorDispatchId) out.creatorDispatchId = node.creatorDispatchId
+  if (node.assigneeSessionId) out.assigneeSessionId = node.assigneeSessionId
+  if (node.lineageFetched) out.lineageFetched = true
+  if (node.source) out.source = node.source
+  return out
+}
+
+// Compact storage encoding: omits default/null/false fields and id fields that can be
+// reconstructed from the map key / node id. loadState accepts both this and the old
+// verbose shape (and old legacy numeric dismissed entries).
+export function serializeStateForStorage(state: BoardState): Record<string, unknown> {
+  const nodes: Record<string, unknown> = {}
+  for (const [key, node] of Object.entries(state.nodes)) {
+    nodes[key] = serializeNodeForStorage(node, key)
+  }
+  const dismissed: Record<string, unknown> = {}
+  for (const [key, entry] of Object.entries(state.dismissed)) {
+    const out: Record<string, unknown> = { at: entry.at }
+    if (entry.status != null) out.status = entry.status
+    if (entry.activityAt != null) out.activityAt = entry.activityAt
+    dismissed[key] = out
+  }
+  return {
+    version: STATE_VERSION,
+    nodes,
+    dismissed,
+    updatedAt: state.updatedAt,
+  }
+}
+
+export function storageValueBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value), 'utf8')
+}
+
 export function loadState(raw: unknown, now = 0): BoardState {
   if (!raw || typeof raw !== 'object') return createEmptyState(now)
   const record = raw as Record<string, unknown>
@@ -179,7 +267,7 @@ export function loadState(raw: unknown, now = 0): BoardState {
   if (!nodesRaw || typeof nodesRaw !== 'object') return createEmptyState(now)
   const nodes: Record<string, StoredNode> = {}
   for (const [key, value] of Object.entries(nodesRaw as Record<string, unknown>)) {
-    const node = normalizeStoredNode(value, now)
+    const node = normalizeStoredNode(value, now, key)
     if (node) nodes[key] = node
   }
   const dismissed: Record<string, DismissedEntry> = {}
@@ -397,6 +485,278 @@ function enforceCaps(state: BoardState): void {
     removeSubtree(candidates[0].id)
   }
   pruneEmptyRoots(state)
+}
+
+export type StorageFitResult = {
+  state: BoardState
+  value: Record<string, unknown>
+  bytes: number
+  /** Node ids evicted (oldest finished first) to fit the storage budget. */
+  evicted: string[]
+  /** Number of stale/orphaned tombstones pruned while fitting. */
+  prunedTombstones: number
+  /** True when metadata/strings had to be trimmed after all finished data was evicted. */
+  trimmed: boolean
+}
+
+function storageNodeIsProtected(node: StoredNode): boolean {
+  return node.active === true
+    || node.status === 'working'
+    || node.status === 'waiting'
+    || node.status === 'waiting_external'
+    || node.status === 'queued'
+}
+
+function truncateText(value: string, maxChars: number): string {
+  if (maxChars <= 0) return ''
+  const chars = Array.from(value)
+  if (chars.length <= maxChars) return value
+  if (maxChars <= 1) return chars.slice(0, maxChars).join('')
+  return `${chars.slice(0, maxChars - 1).join('')}…`
+}
+
+function recomputeRootOrderAnchors(state: BoardState): void {
+  const children = childrenOf(state)
+  for (const root of Object.values(state.nodes)) {
+    if (root.kind !== 'bot' && root.kind !== 'pseudo') continue
+    const descendantMin = earliestDescendantCreation(state, root.id, children)
+    if (descendantMin !== null) root.createdAt = descendantMin
+  }
+}
+
+function trimNodeStrings(state: BoardState, maxChars: number): void {
+  for (const node of Object.values(state.nodes)) {
+    if (node.name) node.name = truncateText(node.name, maxChars)
+    if (maxChars <= 0) {
+      node.where = null
+      node.agentLabel = null
+      node.waitNote = null
+      node.taskTitle = null
+      node.source = null
+      node.botName = null
+    } else {
+      const trim = (value: string | null): string | null => value ? truncateText(value, maxChars) : null
+      node.where = trim(node.where)
+      node.agentLabel = trim(node.agentLabel)
+      node.waitNote = trim(node.waitNote)
+      node.taskTitle = trim(node.taskTitle)
+      node.source = trim(node.source)
+      node.botName = trim(node.botName)
+    }
+  }
+}
+
+function stripOptionalNodeMetadata(state: BoardState, minimal: boolean): void {
+  for (const node of Object.values(state.nodes)) {
+    node.where = null
+    node.agentLabel = null
+    node.taskTitle = null
+    node.source = null
+    node.terminalId = null
+    node.runId = null
+    node.taskId = null
+    node.creatorDispatchId = null
+    node.assigneeSessionId = null
+    node.lineageFetched = false
+    if (minimal) {
+      node.name = ''
+      node.waitNote = null
+      node.botName = null
+      node.worktreeId = null
+      node.chatHome = false
+      node.durationSec = null
+      node.finishedAt = null
+    }
+  }
+}
+
+// Fits a board state into Orca's storage value budget. Normal state only pays for compact
+// serialization; when over budget, deterministically evicts oldest finished subtrees/workers
+// first (never live/waiting/queued nodes or their ancestors/dismissals), then prunes stale
+// tombstones, and only in pathological cases trims metadata while keeping live nodes.
+export function fitStateToStorageBudget(
+  inputState: BoardState,
+  now: number,
+  maxBytes = MAX_STORAGE_VALUE_BYTES,
+): StorageFitResult {
+  let value = serializeStateForStorage(inputState)
+  let bytes = storageValueBytes(value)
+  if (bytes <= maxBytes) {
+    return { state: inputState, value, bytes, evicted: [], prunedTombstones: 0, trimmed: false }
+  }
+
+  const working = clone(inputState)
+  const evicted: string[] = []
+  let prunedTombstones = 0
+  let trimmed = false
+
+  const addSubtree = (id: string, children: Map<string, StoredNode[]>, seen: Set<string>, out: string[]): void => {
+    if (seen.has(id) || !working.nodes[id]) return
+    seen.add(id)
+    out.push(id)
+    for (const child of children.get(id) ?? []) addSubtree(child.id, children, seen, out)
+  }
+
+  // Stale/orphaned tombstones go first (keep protected hidden nodes/tombstones).
+  {
+    const children = childrenOf(working)
+    const memo = new Map<string, boolean>()
+    const subtreeProtected = (id: string): boolean => {
+      const cached = memo.get(id)
+      if (cached !== undefined) return cached
+      const node = working.nodes[id]
+      let live = node ? storageNodeIsProtected(node) : false
+      if (!live) {
+        for (const child of children.get(id) ?? []) {
+          if (subtreeProtected(child.id)) {
+            live = true
+            break
+          }
+        }
+      }
+      memo.set(id, live)
+      return live
+    }
+    for (const [id, entry] of Object.entries(working.dismissed)) {
+      const node = working.nodes[id]
+      const at = entry?.at
+      if (!node) {
+        if (Object.prototype.hasOwnProperty.call(working.dismissed, id)) {
+          delete working.dismissed[id]
+          prunedTombstones += 1
+        }
+        continue
+      }
+      const stale = typeof at !== 'number' || !Number.isFinite(at) || now - at > MAX_TOMBSTONE_AGE_MS
+      if (!stale || subtreeProtected(id)) continue
+      const removed: string[] = []
+      addSubtree(id, children, new Set(), removed)
+      for (const removedId of removed) {
+        delete working.nodes[removedId]
+        delete working.dismissed[removedId]
+      }
+      prunedTombstones += 1
+    }
+    // Drop non-root orphans if any stale cleanup detached them.
+    removeOrphans(working)
+    pruneEmptyRoots(working)
+    if (prunedTombstones > 0) recomputeRootOrderAnchors(working)
+    value = serializeStateForStorage(working)
+    bytes = storageValueBytes(value)
+  }
+
+  if (bytes > maxBytes) {
+    const children = childrenOf(working)
+    const memo = new Map<string, boolean>()
+    const subtreeProtected = (id: string): boolean => {
+      const cached = memo.get(id)
+      if (cached !== undefined) return cached
+      const node = working.nodes[id]
+      let live = node ? storageNodeIsProtected(node) : false
+      if (!live) {
+        for (const child of children.get(id) ?? []) {
+          if (subtreeProtected(child.id)) {
+            live = true
+            break
+          }
+        }
+      }
+      memo.set(id, live)
+      return live
+    }
+    const candidates = Object.values(working.nodes)
+      .filter((node) => (node.kind === 'session' || node.kind === 'worker')
+        && node.status === 'done'
+        && !node.active
+        && !subtreeProtected(node.id))
+      .map((node) => ({
+        id: node.id,
+        score: node.finishedAt ?? node.firstSeenAt ?? 0,
+        createdAt: creationTime(node),
+      }))
+      .sort((a, b) => a.score - b.score || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+
+    for (const candidate of candidates) {
+      if (bytes <= maxBytes) break
+      if (!working.nodes[candidate.id]) continue
+      // Evict finished session subtrees / done worker subtrees, oldest first.
+      const removed: string[] = []
+      addSubtree(candidate.id, children, new Set(), removed)
+      for (const removedId of removed) {
+        delete working.nodes[removedId]
+        delete working.dismissed[removedId]
+      }
+      evicted.push(...removed)
+      const beforePrune = new Set(Object.keys(working.nodes))
+      pruneEmptyRoots(working)
+      for (const id of beforePrune) {
+        if (!working.nodes[id]) evicted.push(id)
+      }
+      value = serializeStateForStorage(working)
+      bytes = storageValueBytes(value)
+    }
+    if (evicted.length > 0) {
+      recomputeRootOrderAnchors(working)
+      value = serializeStateForStorage(working)
+      bytes = storageValueBytes(value)
+    }
+  }
+
+  // Pathological fallback: all finished data is gone but still over budget (typically
+  // huge display strings on live nodes). Trim metadata while keeping live nodes.
+  const applyFallback = (mutate: () => void): void => {
+    if (bytes <= maxBytes) return
+    mutate()
+    trimmed = true
+    value = serializeStateForStorage(working)
+    bytes = storageValueBytes(value)
+  }
+  for (const maxChars of [160, 80, 40, 16]) {
+    applyFallback(() => trimNodeStrings(working, maxChars))
+    if (bytes <= maxBytes) break
+  }
+  applyFallback(() => trimNodeStrings(working, 0))
+  applyFallback(() => stripOptionalNodeMetadata(working, false))
+  applyFallback(() => stripOptionalNodeMetadata(working, true))
+
+  // Absolute last resort for pathological inputs with huge ids/counts: drop oldest
+  // protected non-root subtrees until the value fits. This never runs for normal states.
+  if (bytes > maxBytes) {
+    pruneEmptyRoots(working)
+    value = serializeStateForStorage(working)
+    bytes = storageValueBytes(value)
+  }
+  if (bytes > maxBytes) {
+    const children = childrenOf(working)
+    const candidates = Object.values(working.nodes)
+      .filter((node) => node.kind === 'session' || node.kind === 'worker')
+      .map((node) => ({ id: node.id, score: node.finishedAt ?? node.firstSeenAt ?? 0, createdAt: creationTime(node) }))
+      .sort((a, b) => a.score - b.score || a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+    for (const candidate of candidates) {
+      if (bytes <= maxBytes) break
+      if (!working.nodes[candidate.id]) continue
+      const removed: string[] = []
+      addSubtree(candidate.id, children, new Set(), removed)
+      for (const removedId of removed) {
+        delete working.nodes[removedId]
+        delete working.dismissed[removedId]
+      }
+      evicted.push(...removed)
+      const beforePrune = new Set(Object.keys(working.nodes))
+      pruneEmptyRoots(working)
+      for (const id of beforePrune) {
+        if (!working.nodes[id]) evicted.push(id)
+      }
+      trimmed = true
+      value = serializeStateForStorage(working)
+      bytes = storageValueBytes(value)
+    }
+    if (evicted.length > 0) recomputeRootOrderAnchors(working)
+    value = serializeStateForStorage(working)
+    bytes = storageValueBytes(value)
+  }
+
+  return { state: working, value, bytes, evicted, prunedTombstones, trimmed }
 }
 
 function clearDismissPath(state: BoardState, nodeId: string, now: number): void {

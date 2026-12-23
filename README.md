@@ -84,7 +84,7 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
     - 关闭时处于非运行状态（等你处理 / 等待中 / 已完成）的会话，观察到新的 `activityAt` 严格晚于关闭时基线（例如关闭后收到新消息/agent 新回复）；即使重新对话后任务已经结束、没有任何轮询抓到 `working`，后续 done-only 观测携带更晚 `activityAt` 也会让它以「已完成」复活；隐藏等待会话在 Bot 根被关闭时也会带回整条祖先路径；
     - 被隐藏的父节点子树里新出现活跃任务节点（新 session id 或新 Worker dispatch id）。
   - 不应弹回：仍是相同状态/相同等待备注/相同活动的重复刷新；关闭时正在运行的任务即使 `updatedAt` 持续前进也不弹回，运行中 → 已完成、运行中 → 等你处理 / 等待中保持隐藏（完成/转等待时会把基线状态和活动时间更新到该停止点，包括 done-only 完成观测本身不会复活；之后的新活动或后续真正新的一轮才可复活）；等你处理 / 等待中 / 排队中 → 已完成。
-  - 隐藏状态跨 worker 重启有效（保留隐藏节点的上一条状态用于判断转换；兼容旧版仅时间戳的 `dismissed` 记录：按当前节点状态推断 baseline 状态、把 dismissed 时间戳作为 baseline 活动时间，因此旧关闭的等待/等待中会话若之后有新活动会立即复活，而旧关闭的运行中/已完成节点不会被误判）；空快照不显示空 Bot / 伪根；隐藏墓碑 30 天后连同隐藏节点清理；已完成节点有数量上限。
+  - 隐藏状态跨 worker 重启有效（保留隐藏节点的上一条状态用于判断转换；兼容旧版仅时间戳的 `dismissed` 记录：按当前节点状态推断 baseline 状态、把 dismissed 时间戳作为 baseline 活动时间，因此旧关闭的等待/等待中会话若之后有新活动会立即复活，而旧关闭的运行中/已完成节点不会被误判）；空快照不显示空 Bot / 伪根；隐藏墓碑 30 天后连同隐藏节点清理；已完成节点有数量上限。状态以紧凑格式持久化（省略默认/null/false 字段与可推导 id），并强制 UTF-8 字节预算 ≤ 200,000 字节（Orca 存储值上限 262,144 的安全余量）；超限时按完成时间从旧到新淘汰已完成会话子树/Worker 与陈旧墓碑，绝不淘汰活跃 / 等你处理 / 等待中 / 排队中节点及其祖先和隐藏记录，恢复/重启后内存与持久化一致。
 - **过滤按钮**（头部，紧邻全部折叠按钮左侧）：漏斗图标；关闭时 `title` 为 `只看运行中、等待中与等你处理`，点击开启后只显示 `working` / `waiting`（含 blocked）/ `waiting_external` 节点并保留可见节点的祖先链、剪掉空分支，同时清除折叠状态让匹配节点直接可见，按钮高亮并显示 `aria-pressed="true"`；再次点击恢复完整树（包含未关闭的已完成节点）并恢复之前的折叠状态。过滤为空时显示「没有运行中、等待中或等你处理的任务 / 关掉过滤可查看其他节点」。过滤是面板本地状态，头部计数仍为全量统计。
 - 头部还有：实时计数 `X 会话 · Y Worker 在跑 [· Z 排队] [· W 等待中]`、`N 个等你处理` 琥珀 chip（仅 >0 时显示，只统计等你处理不含等待中）、过滤按钮、全部折叠 / 展开按钮、图例（运行中 / 等待中 / 等你处理 / 排队中 / 已完成）。底部为只读与关闭语义说明。
 
@@ -109,7 +109,7 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
 
 `orca-plugin.json` 声明：
 
-- `storage:own`：保存自己看板的状态（跟踪节点、耗时、隐藏墓碑）；读写失败会记日志并退回内存状态。
+- `storage:own`：保存自己看板的状态（跟踪节点、耗时、隐藏墓碑）；写入紧凑格式且单值不超过 200,000 UTF-8 字节。读写失败会记日志并退回内存状态；失败或加载到旧版/超限冗余状态时，下一次成功刷新会自动重试紧凑保存，不会因 `reconcile` 无变化而跳过错峰修复。
 - `workspace:write`：仅用于「查看」时调用宿主 `workspace.open` / `terminal.focus`。
 
 `execution: "trusted-worker"`：插件 worker 以当前用户账号权限运行独立 Node 进程，因此能以只读方式执行本机 Orca CLI，并只读打开本地 Orca 会话记录数据库读取会话的 provider/model（`node:sqlite` read-only 连接，只执行 `SELECT`，不写入、不修改 Orca 数据）；没有申请未使用的 `workspace:read` / `agent:read` 等。没有外部 npm 依赖、网络请求、图片或字体资源。
@@ -122,10 +122,10 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
 - 开放 `needs_you` / `waiting` / `in_progress` item 发现存在缓存延迟（热 Bot 约 15 秒、空闲 Bot 约 2 分钟；item 被回答/关闭/状态改变后同理），且只检查每个 Bot 最近 5 页（最多 500 条）；`bot item list` 失败时保留上次 item 并最多降级为缺少该等待信号。`in_progress` item 若指向不在 `agent list` 且无法对应已知 Bot chat 的旧 chat，不会合成会话。
 - 群聊成员会话：普通 Bot chat 的 `chat.id` 通常等于 `orcaSessionId`；群聊 / 特殊 chat id（`bot-group-member-…`）的数据没有稳定的一一对应字段，只能尽力按 chat id、标题或 worktree 的 `bot` 字段映射。无法证明 Bot 归属的会话仍会显示在「直接工作区（非 Bot）」下而不是被丢弃。
 - Bot 根节点「查看」优先用该 Bot 的 Home Chat；如果拿不到 Home Chat id 会回退到它当前会话的 chat，再不行给出提示。
-- 看板只检查最近的 400 个 Worker（按 CLI 最新优先），非常老但仍活跃的 Worker 可能被截断；已完成节点最多保留 200 个（总存储节点上限 500），超过时淘汰最旧的已完成子树。
+- 看板只检查最近的 400 个 Worker（按 CLI 最新优先），非常老但仍活跃的 Worker 可能被截断；已完成节点最多保留 200 个（总存储节点上限 500），超过时淘汰最旧的已完成子树。持久化状态另受 200,000 UTF-8 字节预算约束（Orca 单值上限 262,144 字节）：先用紧凑编码（省略默认/null/false 字段与可从节点 id 推导的字段），仍超限时确定性淘汰最旧已完成子树/Worker、清理过期/孤立墓碑并重算根排序锚点；绝不因预算淘汰活跃/等待/排队节点及其祖先/隐藏墓碑。极端情况下只剩活跃节点仍超限时，会精简展示元数据并保留活跃节点保存，同时记一次警告。旧版冗长 `board.state.v1` 仍可兼容加载，并在下次刷新自动紧凑落盘。
 - 会话的起始时间（耗时/timer）取插件首次观察到的活跃时刻（Worker 回退创建的会话取 Worker 派发时间）；Worker 起始时间取 dispatch 的派发时间。用于排序的创建时间优先取真实值：会话取本地会话 DB 的 `record_json.createdAt`（历史已完成会话也会按 tracked session id 回填，旧持久化状态没有 `createdAt` 时也能加载并回退）；Worker 优先取 dispatch 的 `created_at`/`createdAt`，再回退 `dispatched_at` / 已持久化 `startedAt` / worker-list 时间。
 - 会话模型来自本地会话记录 DB：pi / claude / codex 等通常有 `options.model`；当前部分 opencode / opencode2 / antigravity 记录没有 `options.model`，此时只显示 agent（如 `opencode`）。模型支持会话中 `/model` 切换，但最多有约 20 秒缓存延迟；DB 暂时不可用时若此前已持久化过同一 provider 的模型会保留旧值，否则只显示 agent。
-- 存储里的隐藏墓碑 30 天后清理，并同时删除对应的隐藏节点；旧版 `dismissed` 时间戳格式可直接加载。隐藏节点会在内部继续更新，以便判断重新运行/新活动时复活。
+- 存储里的隐藏墓碑 30 天后清理，并同时删除对应的隐藏节点；旧版 `dismissed` 时间戳格式可直接加载。隐藏节点会在内部继续更新，以便判断重新运行/新活动时复活。旧版冗长持久化状态可直接加载，并在下一次成功刷新时自动写回紧凑格式；若之前保存失败，也会在下次刷新（即使看板状态未变化）重试保存。
 
 ## 开发
 

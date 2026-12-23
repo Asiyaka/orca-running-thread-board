@@ -4,9 +4,13 @@ import {
   buildSnapshot,
   createEmptyState,
   dismissNode,
+  fitStateToStorageBudget,
   isEffectivelyDismissed,
   loadState,
+  MAX_STORAGE_VALUE_BYTES,
   reconcile,
+  serializeStateForStorage,
+  storageValueBytes,
   STORAGE_KEY,
   workerHints,
   type BoardState,
@@ -111,6 +115,9 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
   let inFlight: Promise<BoardGetResponse> | null = null
   let saveChain: Promise<void> = Promise.resolve()
   let lastSaveError: string | null = null
+  let needsSave = false
+  let evictionWarned = false
+  let trimWarned = false
   let disposed = false
 
   async function ensureLoaded(): Promise<void> {
@@ -120,6 +127,13 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
       try {
         const raw = await options.orca.storage.get(STORAGE_KEY)
         state = loadState(raw, now())
+        if (raw != null) {
+          const compact = serializeStateForStorage(state)
+          const compactText = JSON.stringify(compact)
+          // Legacy/verbose/oversized state gets one canonical compact save on the next
+          // successful refresh even when reconcile has no changes to report.
+          if (storageValueBytes(raw) > MAX_STORAGE_VALUE_BYTES || JSON.stringify(raw) !== compactText) needsSave = true
+        }
       } catch (error) {
         log(`读取看板状态失败，已从空状态开始：${errorText(error)}`)
         state = createEmptyState(now())
@@ -134,13 +148,27 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
   }
 
   function saveState(): Promise<void> {
-    const snapshot = state
+    const fitted = fitStateToStorageBudget(state, now())
+    if (fitted.evicted.length > 0 && !evictionWarned) {
+      evictionWarned = true
+      log(`看板状态超过存储预算，已清理 ${fitted.evicted.length} 个旧已完成节点（保留活跃/等待/排队节点）`)
+    }
+    if (fitted.trimmed && !trimWarned) {
+      trimWarned = true
+      log('看板状态超过存储预算且已完成节点已清理，仍超限：已精简元数据后保存（保留活跃节点）')
+    }
+    if (fitted.state !== state) state = fitted.state
+    const snapshot = fitted.value
+    const payloadText = JSON.stringify(snapshot)
+    needsSave = true
     saveChain = saveChain.then(async () => {
       try {
         await options.orca.storage.set(STORAGE_KEY, snapshot)
         lastSaveError = null
+        if (JSON.stringify(serializeStateForStorage(state)) === payloadText) needsSave = false
       } catch (error) {
         const message = errorText(error)
+        needsSave = true
         if (lastSaveError !== message) log(`保存看板状态失败（继续保留在内存中）：${message}`)
         lastSaveError = message
       }
@@ -162,7 +190,8 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
       const at = now()
       const result = reconcile(state, observation, at)
       state = result.state
-      if (result.changed) await saveState()
+      if (result.changed) needsSave = true
+      if (needsSave) await saveState()
       lastError = null
       lastWarnings = observation.warnings ?? []
       const snapshot = buildSnapshot(state, at)
@@ -391,6 +420,7 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
     const result = dismissNode(state, id, at)
     if (result.error) return { ok: false, error: result.error }
     state = result.state
+    needsSave = true
     await saveState()
     const snapshot = buildSnapshot(state, at)
     lastGoodSnapshot = snapshot

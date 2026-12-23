@@ -1,9 +1,17 @@
 // Service/handler tests with fake storage, collector, opener and host.
 import { assert, test } from 'orca/testing'
 import { createBoardService } from './service.ts'
-import { STORAGE_KEY, createEmptyState, dismissNode, reconcile } from './board.ts'
+import {
+  MAX_STORAGE_VALUE_BYTES,
+  STORAGE_KEY,
+  createEmptyState,
+  dismissNode,
+  loadState,
+  reconcile,
+  storageValueBytes,
+} from './board.ts'
 import type { Observation } from './collector.ts'
-import { makeObservation, observedBot, observedSession, observedWorker } from './fixtures.ts'
+import { buildOversizedBoardState, makeObservation, observedBot, observedSession, observedWorker } from './fixtures.ts'
 
 type ScriptItem = Observation | Error | ((hints?: unknown) => Observation | Promise<Observation>)
 
@@ -634,4 +642,135 @@ test('board.get passes effectively dismissed session ids (own or dismissed ances
   })
   await ancestorService.get()
   assert.deepEqual(ancestorCollector.hiddenSessionIds(), ['sess-1'])
+})
+
+test('legacy verbose state gets one compact save on refresh even when reconcile changes nothing', async () => {
+  const now = 13_000_000
+  const active = activeObs(now)
+  const verbose = JSON.parse(JSON.stringify(reconcile(createEmptyState(0), active, now).state))
+  const storage = fakeStorage({ [STORAGE_KEY]: verbose })
+  const collector = scriptedCollector([active, active])
+  const service = createBoardService({
+    orca: fakeOrca(storage),
+    collector,
+    opener: fakeOpener(),
+    now: () => now,
+    ttlMs: 0,
+    log: () => {},
+  })
+  const first = await service.get()
+  assert.equal(first.ok, true)
+  assert.equal(collector.calls(), 1)
+  assert.equal(storage.writes(), 1)
+  const saved = storage.data[STORAGE_KEY]
+  assert.ok(saved)
+  assert.ok(storageValueBytes(saved) < storageValueBytes(verbose))
+  assert.ok(loadState(saved, now).nodes['session:sess-1'])
+
+  // Needs-save flag cleared after compact success: identical refresh does not rewrite.
+  const second = await service.get()
+  assert.equal(second.ok, true)
+  assert.equal(storage.writes(), 1)
+})
+
+test('failed save sets a retry flag so the next unchanged refresh persists and clears it', async () => {
+  const now = 13_500_000
+  const active = activeObs(now)
+  const storage = fakeStorage()
+  storage.failSet(true)
+  const logs: string[] = []
+  const collector = scriptedCollector([active, active, active])
+  const service = createBoardService({
+    orca: fakeOrca(storage),
+    collector,
+    opener: fakeOpener(),
+    now: () => now,
+    ttlMs: 0,
+    log: (message) => logs.push(message),
+  })
+  const first = await service.get()
+  assert.equal(first.ok, true)
+  assert.equal(storage.data[STORAGE_KEY], undefined)
+  assert.ok(logs.some((line) => line.includes('保存看板状态失败')))
+
+  storage.failSet(false)
+  const second = await service.get()
+  assert.equal(second.ok, true)
+  assert.ok(storage.data[STORAGE_KEY])
+  assert.equal(storage.writes(), 1)
+  assert.ok(storageValueBytes(storage.data[STORAGE_KEY]) <= MAX_STORAGE_VALUE_BYTES)
+
+  // Retry flag is cleared once the compact save succeeds.
+  const third = await service.get()
+  assert.equal(third.ok, true)
+  assert.equal(storage.writes(), 1)
+})
+
+test('oversized legacy load is compacted and saved through a hard 262144-byte storage cap', async () => {
+  const now = 14_000_000
+  const oversized = buildOversizedBoardState(now)
+  const raw = JSON.parse(JSON.stringify(oversized))
+  assert.ok(storageValueBytes(raw) > MAX_STORAGE_VALUE_BYTES)
+  const baseStorage = fakeStorage({ [STORAGE_KEY]: raw })
+  const setBytes: number[] = []
+  const cappedStorage = {
+    ...baseStorage,
+    async get(key: string): Promise<any> {
+      return baseStorage.get(key)
+    },
+    async set(key: string, value: any): Promise<void> {
+      const bytes = storageValueBytes(value)
+      setBytes.push(bytes)
+      if (bytes > 262_144) throw new Error('value exceeds 262144 bytes')
+      return baseStorage.set(key, value)
+    },
+  }
+  const observation = makeObservation({
+    bots: [observedBot()],
+    sessions: [
+      observedSession('active-sess', {
+        createdAt: oversized.nodes['session:active-sess'].createdAt,
+        activityAt: oversized.nodes['session:active-sess'].activityAt,
+        botId: 'bot-dev', botName: '开发工程师', chatId: 'active-sess', worktreeId: 'wt-active',
+      }),
+      observedSession('wait-sess', {
+        createdAt: oversized.nodes['session:wait-sess'].createdAt,
+        activityAt: oversized.nodes['session:wait-sess'].activityAt,
+        status: 'waiting_external', waitNote: '等待中 Item #222 · 租约',
+        waitItem: { botId: 'bot-dev', number: 222 },
+        botId: 'bot-dev', botName: '开发工程师', chatId: 'wait-sess',
+      }),
+      observedSession('hidden-active', {
+        createdAt: oversized.nodes['session:hidden-active'].createdAt,
+        activityAt: oversized.nodes['session:hidden-active'].activityAt,
+        botId: 'bot-dev', botName: '开发工程师', chatId: 'hidden-active',
+      }),
+    ],
+    workers: [observedWorker('active-w', {
+      startedAt: oversized.nodes['worker:active-w'].createdAt,
+      createdAt: oversized.nodes['worker:active-w'].createdAt,
+      creatorSessionId: 'active-sess', worktreeId: 'wt-active',
+    })],
+  })
+  const service = createBoardService({
+    orca: fakeOrca(cappedStorage),
+    collector: scriptedCollector([observation]),
+    opener: fakeOpener(),
+    now: () => now,
+    ttlMs: 0,
+    log: () => {},
+  })
+  const result = await service.get()
+  assert.equal(result.ok, true)
+  assert.ok(setBytes.length >= 1)
+  assert.ok(setBytes.every((bytes) => bytes <= MAX_STORAGE_VALUE_BYTES))
+  const saved = baseStorage.data[STORAGE_KEY]
+  assert.ok(saved)
+  assert.ok(storageValueBytes(saved) <= MAX_STORAGE_VALUE_BYTES)
+  const reloaded = loadState(saved, now)
+  for (const id of ['bot:bot-dev', 'session:active-sess', 'worker:active-w', 'session:wait-sess', 'session:hidden-active']) {
+    assert.ok(reloaded.nodes[id], `expected ${id} persisted`)
+  }
+  assert.ok(reloaded.dismissed['session:hidden-active'])
+  assert.equal(reloaded.nodes['session:done-000'], undefined)
 })
