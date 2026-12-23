@@ -1026,33 +1026,39 @@ test('in_progress items mark done sessions waiting_external, keep active work an
   assert.ok(inProg)
   assert.equal(inProg.status, 'waiting_external')
   assert.equal(inProg.waitNote, '等待中 Item #227')
+  assert.deepEqual(inProg.waitItem, { botId: 'bot-dev', number: 227 })
   assert.equal(inProg.name, '[demo:alpha:DEMO-104] 主控轮换')
 
   const working = observation.sessions.find((session) => session.orcaSessionId === 'chat-working')
   assert.ok(working)
   assert.equal(working.status, 'working')
   assert.equal(working.waitNote, null)
+  assert.equal(working.waitItem, null)
 
   const blocked = observation.sessions.find((session) => session.orcaSessionId === 'chat-blocked')
   assert.ok(blocked)
   assert.equal(blocked.status, 'waiting')
   assert.equal(blocked.waitNote, '等待你处理')
+  assert.equal(blocked.waitItem, null)
 
   const needs = observation.sessions.find((session) => session.orcaSessionId === 'chat-needs')
   assert.ok(needs)
   assert.equal(needs.status, 'waiting')
   assert.equal(needs.waitNote, '等你处理 Item #300')
+  assert.deepEqual(needs.waitItem, { botId: 'bot-dev', number: 300 })
 
   const waitNote = observation.sessions.find((session) => session.orcaSessionId === 'chat-wait-note')
   assert.ok(waitNote)
   assert.equal(waitNote.status, 'waiting_external')
   assert.ok(waitNote.waitNote?.startsWith('等待中 Item #222 · SIT 部署租约被占用'))
   assert.ok(waitNote.waitNote?.includes('等 2 项'))
+  assert.deepEqual(waitNote.waitItem, { botId: 'bot-dev', number: 222 })
 
   const waitPlain = observation.sessions.find((session) => session.orcaSessionId === 'chat-wait-plain')
   assert.ok(waitPlain)
   assert.equal(waitPlain.status, 'waiting_external')
   assert.equal(waitPlain.waitNote, '等待中 Item #224 等 2 项')
+  assert.deepEqual(waitPlain.waitItem, { botId: 'bot-dev', number: 224 })
 
   assert.ok(!observation.sessions.some((session) => session.orcaSessionId === 'ghost-inprogress-400'))
   assert.ok(!observation.sessions.some((session) => session.orcaSessionId === 'bot-group-member-group-1'))
@@ -1092,12 +1098,14 @@ test('in_progress waiting_external persists, revives dismissed sessions and reso
   assert.ok(session)
   assert.equal(session.status, 'waiting_external')
   assert.equal(session.waitNote, '等待中 Item #227')
+  assert.deepEqual(session.waitItem, { botId: 'bot-dev', number: 227 })
   assert.equal(snapshot.stats.waitingExternal, 1)
 
   // Persisted state round-trips the waiting_external status and note.
   const loaded = loadState(JSON.parse(JSON.stringify(state)), now + 200)
   assert.equal(loaded.nodes['session:chat-task-dev'].status, 'waiting_external')
   assert.equal(loaded.nodes['session:chat-task-dev'].waitNote, '等待中 Item #227')
+  assert.deepEqual(loaded.nodes['session:chat-task-dev'].waitItem, { botId: 'bot-dev', number: 227 })
 
   // An active worker descendant outranks waiting_external even with in_progress item.
   const workerNow = now + 1_000

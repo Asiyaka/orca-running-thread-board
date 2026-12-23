@@ -184,6 +184,20 @@ function kindTag(kind, word) {
   return `<span class="kind-tag tag-${kind}">${word}</span>`
 }
 
+function waitNoteInnerHtml(node) {
+  const text = typeof node.waitNote === 'string' ? node.waitNote : ''
+  if (!text) return ''
+  const number = node.waitItem && node.waitItem.number
+  if (number == null) return esc(text)
+  const label = `Item #${number}`
+  const escapedText = esc(text)
+  const escapedLabel = esc(label)
+  const index = escapedText.indexOf(escapedLabel)
+  if (index < 0) return escapedText
+  const button = `<button class="wait-item-link" type="button" data-action="open-item" data-id="${esc(node.id)}" title="跳转到对应会话并在 Orca 右侧栏打开 ${esc(label)}">${escapedLabel}</button>`
+  return escapedText.slice(0, index) + button + escapedText.slice(index + escapedLabel.length)
+}
+
 function subHtml(node) {
   if (node.kind === 'bot') {
     const s = count(node)
@@ -210,7 +224,7 @@ function subHtml(node) {
     }
     if (node.waitNote) {
       const noteClass = node.status === 'waiting_external' ? 'wait-note wait-hold' : 'wait-note'
-      html += ` · <span class="${noteClass}" title="${esc(node.waitNote)}">${esc(node.waitNote)}</span>`
+      html += ` · <span class="${noteClass}" title="${esc(node.waitNote)}">${waitNoteInnerHtml(node)}</span>`
     }
     return html
   }
@@ -528,6 +542,27 @@ async function handleView(id) {
   }
 }
 
+async function handleOpenItem(id) {
+  const node = findNode(id)
+  if (!node) {
+    showToast('找不到该节点，可能已被关闭或已结束')
+    return
+  }
+  try {
+    const result = await request('board.openItem', { id })
+    if (result && result.ok) {
+      expandAncestors(id)
+      flashRow(id)
+      showToast(result.message || '已在 Orca 中打开对应会话与 Item')
+      void refreshBoard()
+    } else {
+      showToast((result && result.error) || '打开 Item 失败')
+    }
+  } catch (error) {
+    showToast(`打开 Item 失败：${errText(error)}`)
+  }
+}
+
 async function handleClose(id) {
   try {
     const result = await request('board.dismiss', { id })
@@ -606,6 +641,7 @@ function bindEvents() {
     const id = target.dataset.id
     if (!id) return
     if (action === 'view') void handleView(id)
+    else if (action === 'open-item') void handleOpenItem(id)
     else if (action === 'close') void handleClose(id)
   })
 

@@ -73,6 +73,7 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
   - Bot 会话：打开对应 bot chat；失败时回退到工作区。
   - Worker / 直接工作区会话：优先 `terminal.focus` / `workspace.open` 宿主 API，再回退 `orca worktree activate --worktree id:<worktreeId>`；失败会以 toast 给出可读原因，不会崩溃。
   - 活跃行悬停 / 聚焦时显示，已完成行常显；点击成功会闪烁该行。
+- **Item #N 跳转**：等待备注里的 `Item #N`（「等你处理 Item #199」/「等待中 Item #199」）是可点击链接；点击后先跳转到对应会话，再通过 Orca 深链 `orca://bot/<botId>?botItem=<N>` 在右侧栏打开对应 Item 事项。Bot 侧会话同时保留「查看」按钮。
 - **关闭**：Bot 根、会话、Worker 无论处于运行中 / 等你处理 / 等待中 / 排队中 / 已完成，都显示关闭按钮（活跃 / 等待行悬停或聚焦时显示，已完成行常显）；点击立即把该节点整棵子树从看板隐藏，**不影响 Orca 真实任务**；隐藏状态持久化。「直接工作区（非 Bot）」伪根是容器，仍不可关闭。
   - 隐藏节点仍保留在内部状态并随数据刷新更新状态 / 等待原因 / 创建时间 / 活动时间，只是不出现在快照里；重复相同的活跃刷新不会弹回。
   - 关闭时会把当前状态与活动时间写入 dismissal baseline（`{ at, status, activityAt }`），整棵隐藏子树各自保留基线；会话活动时间 `activityAt = max(agent.updatedAt, chat.lastActivityAt)`。

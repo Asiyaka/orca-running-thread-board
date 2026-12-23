@@ -12,6 +12,7 @@ export function activateWith(orca: OrcaWorkerApi, overrides: WorkerOverrides = {
   service = active
   orca.panels.handle('board.get', async () => active.get())
   orca.panels.handle('board.view', async (input) => active.view(input))
+  orca.panels.handle('board.openItem', async (input) => active.openItem(input))
   orca.panels.handle('board.dismiss', async (input) => active.dismiss(input))
   return active
 }

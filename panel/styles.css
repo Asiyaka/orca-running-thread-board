@@ -351,6 +351,28 @@ body {
 .wait-note.wait-hold {
   color: color-mix(in srgb, var(--rtb-hold) 78%, var(--rtb-fg));
 }
+.wait-item-link {
+  display: inline;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  font-weight: 650;
+  color: color-mix(in srgb, #3b82f6 78%, var(--rtb-fg));
+  text-decoration: underline;
+  text-decoration-thickness: 1px;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  border-radius: 3px;
+}
+.wait-item-link:hover {
+  color: color-mix(in srgb, #2563eb 88%, var(--rtb-fg));
+}
+.wait-item-link:focus-visible {
+  outline: 1px solid color-mix(in srgb, #3b82f6 75%, transparent);
+  outline-offset: 1px;
+}
 
 .meta {
   flex: 0 0 auto;

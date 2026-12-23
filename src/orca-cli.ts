@@ -30,6 +30,7 @@ export type ReadCommand =
 
 export type OpenBotChatParams = { chatId: string; botName: string; focus?: boolean }
 export type ActivateWorktreeParams = { worktreeId: string }
+export type OpenBotItemParams = { botId: string; itemNumber: number }
 
 function executable(path: string): string | null {
   try {
@@ -165,6 +166,70 @@ export function buildActivateWorktreeArgv(params: ActivateWorktreeParams): strin
   return ['worktree', 'activate', '--worktree', `id:${params.worktreeId}`, ...TAIL]
 }
 
+// Orca's registered deep link for opening one bot item in the right sidebar.
+// Shape mirrors Orca's bot deep-link parser: orca://bot/<botId>?botItem=<number>.
+export function buildBotItemDeepLink(params: OpenBotItemParams): string {
+  if (typeof params.botId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(params.botId)) {
+    throw new OrcaCliError('invalid_params', 'unsafe bot id')
+  }
+  const number = params.itemNumber
+  if (typeof number !== 'number' || !Number.isInteger(number) || number < 1 || number > 9_999_999_999) {
+    throw new OrcaCliError('invalid_params', 'invalid item number')
+  }
+  return `orca://bot/${params.botId}?botItem=${number}`
+}
+
+export type LaunchUrlOptions = {
+  env?: NodeJS.ProcessEnv
+  timeoutMs?: number
+  platform?: NodeJS.Platform
+  spawnFn?: (command: string, args: string[], options: any) => any
+}
+
+// Hand a validated orca:// deep link to the OS protocol handler without any shell interpolation.
+export function launchDeepLink(url: string, options: LaunchUrlOptions = {}): Promise<void> {
+  if (typeof url !== 'string' || !/^orca:\/\/bot\/[A-Za-z0-9_-]{1,128}\?botItem=[1-9]\d{0,9}$/.test(url)) {
+    return Promise.reject(new OrcaCliError('invalid_params', 'unsafe deep link'))
+  }
+  const platform = options.platform ?? process.platform
+  const spawnFn = options.spawnFn ?? spawn
+  const command = platform === 'darwin' ? '/usr/bin/open' : (platform === 'win32' ? 'cmd' : 'xdg-open')
+  const args = platform === 'win32' ? ['/d', '/s', '/c', `start "" "${url}"`] : [url]
+  const timeoutMs = options.timeoutMs ?? 10_000
+  return new Promise((resolve, reject) => {
+    let settled = false
+    let stderr = ''
+    const child = spawnFn(command, args, {
+      env: cleanEnv(options.env ?? process.env),
+      shell: false,
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+    })
+    const finish = (fn: () => void) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      fn()
+    }
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL') } catch { /* already gone */ }
+      finish(() => reject(new OrcaCliError('timeout', `打开 Orca 深链超过 ${timeoutMs}ms 未响应`)))
+    }, timeoutMs)
+    child.stderr?.on('data', (chunk: Buffer) => {
+      if (stderr.length < 512) stderr += chunk.toString('utf8')
+    })
+    child.on('error', (error: NodeJS.ErrnoException) => {
+      finish(() => reject(new OrcaCliError('spawn_failed', `无法打开 Orca 深链：${error.code ?? error.message}`)))
+    })
+    child.on('close', (code: number | null, signal: NodeJS.Signals | null) => {
+      finish(() => {
+        if (code === 0) resolve()
+        else reject(new OrcaCliError('open_failed', stderr.trim().slice(0, 200) || `打开 Orca 深链失败（exit ${code ?? signal ?? '?'}）`))
+      })
+    })
+  })
+}
+
 function unwrapEnvelope(value: unknown): unknown {
   if (!value || typeof value !== 'object') {
     throw new OrcaCliError('bad_output', 'Orca CLI output was not a JSON object')
@@ -257,6 +322,7 @@ export type OrcaCli = {
   run(command: ReadCommand, params?: Record<string, unknown>, options?: { timeoutMs?: number }): Promise<unknown>
   openBotChat(params: OpenBotChatParams): Promise<unknown>
   activateWorktree(params: ActivateWorktreeParams): Promise<unknown>
+  openBotItem(params: OpenBotItemParams): Promise<unknown>
 }
 
 export type CreateOrcaCliOptions = {
@@ -265,12 +331,15 @@ export type CreateOrcaCliOptions = {
   timeoutMs?: number
   openTimeoutMs?: number
   exec?: (bin: string, argv: string[], options: ExecJsonOptions) => Promise<unknown>
+  launchUrl?: (url: string, options?: { timeoutMs?: number }) => Promise<void>
   resolve?: () => string
 }
 
 export function createOrcaCliClient(options: CreateOrcaCliOptions = {}): OrcaCli {
   const env = options.env ?? process.env
   const exec = options.exec ?? execJson
+  const launch = options.launchUrl ?? ((url: string, launchOptions: { timeoutMs?: number } = {}) =>
+    launchDeepLink(url, { env, timeoutMs: launchOptions.timeoutMs }))
   const timeoutMs = options.timeoutMs ?? 15_000
   const openTimeoutMs = options.openTimeoutMs ?? 15_000
   let cachedBin: string | null = options.bin ?? null
@@ -293,6 +362,11 @@ export function createOrcaCliClient(options: CreateOrcaCliOptions = {}): OrcaCli
     async activateWorktree(params) {
       const argv = buildActivateWorktreeArgv(params)
       return exec(bin(), argv, { env, timeoutMs: openTimeoutMs })
+    },
+    async openBotItem(params) {
+      const url = buildBotItemDeepLink(params)
+      await launch(url, { timeoutMs: openTimeoutMs })
+      return { opened: true }
     },
   }
 }

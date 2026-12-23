@@ -18,11 +18,13 @@ import {
   OrcaCliError,
   type ActivateWorktreeParams,
   type OpenBotChatParams,
+  type OpenBotItemParams,
   type OrcaCli,
 } from './orca-cli.ts'
 import type {
   BoardDismissResponse,
   BoardGetResponse,
+  BoardOpenItemResponse,
   BoardSnapshot,
   BoardViewResponse,
 } from './protocol.ts'
@@ -42,6 +44,7 @@ export type OrcaHostLike = {
 export type BoardOpener = {
   openBotChat(params: OpenBotChatParams): Promise<unknown>
   activateWorktree(params: ActivateWorktreeParams): Promise<unknown>
+  openBotItem(params: OpenBotItemParams): Promise<unknown>
 }
 
 export type BoardServiceOptions = {
@@ -57,6 +60,7 @@ export type BoardServiceOptions = {
 export type BoardService = {
   get(): Promise<BoardGetResponse>
   view(input: unknown): Promise<BoardViewResponse>
+  openItem(input: unknown): Promise<BoardOpenItemResponse>
   dismiss(input: unknown): Promise<BoardDismissResponse>
   dispose(): void
 }
@@ -326,6 +330,54 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
     return { ok: false, error: lastFailure ? `打开 Worker 失败：${lastFailure}` : '该 Worker 没有可打开的工作区或会话' }
   }
 
+  async function openItem(input: unknown): Promise<BoardOpenItemResponse> {
+    const id = validId(input)
+    if (!id) return { ok: false, error: '无效的节点 ID' }
+    await ensureLoaded()
+    const node = state.nodes[id]
+    if (!node) return { ok: false, error: '找不到该节点，可能已被关闭或已结束' }
+    const target = node.waitItem
+    if (!target) return { ok: false, error: '该节点没有可跳转的 Item' }
+
+    const failures: string[] = []
+    let sessionOpened = false
+    if (node.chatId && node.botName) {
+      try {
+        await opener.openBotChat({ chatId: node.chatId, botName: node.botName, focus: true })
+        sessionOpened = true
+      } catch (error) {
+        failures.push(`打开对应会话失败：${errorText(error)}`)
+      }
+    } else if (node.worktreeId) {
+      try {
+        await openWorkspace(node.worktreeId)
+        sessionOpened = true
+      } catch (error) {
+        failures.push(`打开对应会话失败：${errorText(error)}`)
+      }
+    } else {
+      failures.push('该会话没有可打开的目标（缺少 chat / 工作区信息）')
+    }
+
+    let itemOpened = false
+    try {
+      await opener.openBotItem({ botId: target.botId, itemNumber: target.number })
+      itemOpened = true
+    } catch (error) {
+      failures.push(`打开 Item #${target.number} 失败：${errorText(error)}`)
+    }
+
+    if (!sessionOpened || !itemOpened) {
+      return { ok: false, id, kind: node.kind, error: failures.join('；') || '打开 Item 失败' }
+    }
+    return {
+      ok: true,
+      id,
+      kind: node.kind,
+      message: `已在 Orca 中打开：对应会话与 Item #${target.number}`,
+    }
+  }
+
   async function dismiss(input: unknown): Promise<BoardDismissResponse> {
     const id = validId(input)
     if (!id) return { ok: false, error: '无效的节点 ID' }
@@ -348,6 +400,7 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
   return {
     get,
     view,
+    openItem,
     dismiss,
     dispose() {
       disposed = true

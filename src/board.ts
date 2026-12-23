@@ -6,6 +6,7 @@ import type {
   BoardViewNode,
   NodeKind,
   NodeStatus,
+  WaitItemTarget,
 } from './protocol.ts'
 import type {
   Observation,
@@ -29,6 +30,7 @@ export type StoredNode = {
   name: string
   status: NodeStatus
   waitNote: string | null
+  waitItem?: WaitItemTarget | null
   where: string | null
   agentLabel: string | null
   /** Real task/session creation time used for stable chronological ordering. */
@@ -97,6 +99,15 @@ function nullableString(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
 }
 
+function normalizeWaitItem(value: unknown): WaitItemTarget | null {
+  if (!value || typeof value !== 'object') return null
+  const record = value as Record<string, unknown>
+  const botId = nullableString(record.botId)
+  const number = record.number
+  if (!botId || typeof number !== 'number' || !Number.isInteger(number) || number <= 0) return null
+  return { botId, number }
+}
+
 function normalizeStoredNode(raw: unknown, fallbackNow: number): StoredNode | null {
   if (!raw || typeof raw !== 'object') return null
   const value = raw as Record<string, unknown>
@@ -122,6 +133,7 @@ function normalizeStoredNode(raw: unknown, fallbackNow: number): StoredNode | nu
     name: nullableString(value.name) ?? id,
     status,
     waitNote: nullableString(value.waitNote),
+    waitItem: normalizeWaitItem(value.waitItem),
     where: nullableString(value.where),
     agentLabel: nullableString(value.agentLabel),
     createdAt,
@@ -207,6 +219,7 @@ function makeNode(partial: Partial<StoredNode> & { id: string; kind: NodeKind; n
     parentId: null,
     status: 'working',
     waitNote: null,
+    waitItem: null,
     where: null,
     agentLabel: null,
     createdAt: 0,
@@ -535,6 +548,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
     node.where = session.where
     node.status = session.status
     node.waitNote = session.waitNote
+    node.waitItem = session.waitItem ?? null
     node.botId = session.botId
     node.botName = session.botName
     node.chatId = session.chatId
@@ -602,6 +616,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
     node.name = worker.name
     node.status = worker.status
     node.waitNote = worker.waitNote
+    node.waitItem = null
     node.agentLabel = worker.agentLabel
     node.worktreeId = worker.worktreeId
     node.terminalId = worker.terminalId
@@ -650,6 +665,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
         existing.chatId = meta.chatId
         existing.chatHome = meta.chatHome
         existing.worktreeId = meta.worktreeId
+        existing.waitItem = meta.waitItem ?? null
         existing.agentLabel = sessionAgentLabel(meta, existing.agentLabel)
       }
       if (meta?.createdAt != null && Number.isFinite(meta.createdAt)) existing.createdAt = meta.createdAt
@@ -675,6 +691,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
       parentId,
       status: 'working',
       waitNote: meta?.waitNote ?? null,
+      waitItem: meta?.waitItem ?? null,
       where: meta?.where ?? 'workspace · 工作区',
       botId: meta?.botId ?? null,
       botName: meta?.botName ?? null,
@@ -731,6 +748,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
       node.active = true
       node.status = observed.status
       node.waitNote = observed.waitNote
+      node.waitItem = null
       node.finishedAt = null
       node.durationSec = null
       continue
@@ -739,6 +757,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
       node.active = false
       node.status = 'done'
       node.waitNote = null
+      node.waitItem = null
       node.finishedAt = node.finishedAt ?? now
       node.durationSec = node.durationSec ?? computedDuration(node.startedAt, node.firstSeenAt, node.finishedAt)
     }
@@ -758,9 +777,11 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
         // downgrade active work to 等待中.
         node.status = 'working'
         node.waitNote = null
+        node.waitItem = null
       } else {
         node.status = observed.status
         node.waitNote = observed.waitNote
+        node.waitItem = observed.waitItem ?? null
       }
       node.finishedAt = null
       node.durationSec = null
@@ -771,6 +792,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
       node.active = true
       node.status = 'working'
       node.waitNote = null
+      node.waitItem = null
       if (wasDone) node.startedAt = now
       node.finishedAt = null
       node.durationSec = null
@@ -780,6 +802,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
       node.active = false
       node.status = 'done'
       node.waitNote = null
+      node.waitItem = null
       node.finishedAt = node.finishedAt ?? now
       node.durationSec = node.durationSec ?? computedDuration(node.startedAt, node.firstSeenAt, node.finishedAt)
     }
@@ -856,6 +879,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
       root.active = true
       root.status = 'working'
       root.waitNote = null
+      root.waitItem = null
       root.startedAt = null
       root.finishedAt = null
       root.durationSec = null
@@ -863,6 +887,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
       root.active = false
       root.status = 'done'
       root.waitNote = null
+      root.waitItem = null
       root.startedAt = null
       const finish = root.finishedAt ?? Math.max(...children.map((child) => child.finishedAt ?? now))
       root.finishedAt = finish
@@ -924,6 +949,9 @@ export function buildSnapshot(state: BoardState, now: number): BoardSnapshot {
       canView,
       canDismiss,
       children: kids.map(toView),
+    }
+    if ((node.status === 'waiting' || node.status === 'waiting_external') && node.kind === 'session' && node.waitItem) {
+      view.waitItem = node.waitItem
     }
     if (node.kind === 'bot') {
       view.initial = botInitial(node.name)

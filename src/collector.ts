@@ -2,6 +2,7 @@
 // The pure buildObservation() is what tests exercise; createLiveCollector() only adds
 // caching, bounded concurrency and defensive reads around it.
 import type { OrcaCli } from './orca-cli.ts'
+import type { WaitItemTarget } from './protocol.ts'
 import {
   createSessionModelReader,
   type SessionModelInfo,
@@ -74,6 +75,8 @@ export type ObservedSession = {
   activityAt: number | null
   status: 'working' | 'waiting' | 'waiting_external'
   waitNote: string | null
+  /** Open item backing waitNote, when the note names a real positive item number. */
+  waitItem?: WaitItemTarget | null
   agent: string | null
   model: string | null
   workspace: string | null
@@ -385,12 +388,26 @@ export function formatNeedsYouWaitNote(items: NeedsYouItem[] | null | undefined)
   return items.length > 1 ? `${head} 等 ${items.length} 项` : head
 }
 
-export function formatWaitingExternalNote(items: NeedsYouItem[] | null | undefined): string {
-  if (!items || items.length === 0) return ''
+function waitingExternalLeadItem(items: NeedsYouItem[] | null | undefined): NeedsYouItem | null {
+  if (!items || items.length === 0) return null
   // Prefer a waiting item that carries wait.text; otherwise use the first
   // item in the caller's deterministic priority order (in_progress when no
   // waiting reason is available).
-  const first = items.find((item) => item.waitText && item.waitText.trim()) ?? items[0]
+  return items.find((item) => item.waitText && item.waitText.trim()) ?? items[0] ?? null
+}
+
+function waitItemTarget(item: NeedsYouItem | null | undefined, fallbackBotId: string | null): WaitItemTarget | null {
+  if (!item) return null
+  const botId = item.botId ?? fallbackBotId
+  if (!botId) return null
+  if (typeof item.number !== 'number' || !Number.isInteger(item.number) || item.number <= 0) return null
+  return { botId, number: item.number }
+}
+
+export function formatWaitingExternalNote(items: NeedsYouItem[] | null | undefined): string {
+  if (!items || items.length === 0) return ''
+  const first = waitingExternalLeadItem(items)
+  if (!first) return ''
   let label: string
   if (first.number != null) label = `Item #${first.number}`
   else if (first.chatTitle) label = `「${shortText(first.chatTitle, 18)}」`
@@ -533,9 +550,9 @@ export function buildObservation(input: ObservationInput): Observation {
     const waitingItems = waitingByChat.get(sessionId) ?? []
     const inProgressItems = inProgressByChat.get(sessionId) ?? []
     const need = needItems[0]
-    const waitItem = waitingItems[0]
+    const waitingItem = waitingItems[0]
     const inProgressItem = inProgressItems[0]
-    const itemHint = need ?? waitItem ?? inProgressItem
+    const itemHint = need ?? waitingItem ?? inProgressItem
     let matched = chatLookup.get(sessionId)
     let chat: RawChat | null = matched?.chat ?? null
     let botName: string | null = matched?.botName ?? null
@@ -586,14 +603,17 @@ export function buildObservation(input: ObservationInput): Observation {
     const externalNote = formatWaitingExternalNote(externalItems)
     let status: ObservedSession['status'] = 'working'
     let waitNote: string | null = null
+    let waitItem: WaitItemTarget | null = null
     if (needsYouNote || agentWaiting) {
       status = 'waiting'
       waitNote = needsYouNote || '等待你处理'
+      if (needsYouNote) waitItem = waitItemTarget(need, bot?.id ?? null)
     } else if (!agentWorking && externalNote) {
       // Done/missing agent with no active work: an open waiting/in_progress
       // item keeps it active as 等待中 instead of letting it fall into done.
       status = 'waiting_external'
       waitNote = externalNote
+      waitItem = waitItemTarget(waitingExternalLeadItem(externalItems), bot?.id ?? null)
     }
     const modelInfo = input.sessionModels?.[sessionId]
     const agentName = str(agent?.agent) ?? str(modelInfo?.provider)
@@ -612,6 +632,7 @@ export function buildObservation(input: ObservationInput): Observation {
       activityAt,
       status,
       waitNote,
+      waitItem,
       agent: agentName,
       model: modelName,
       workspace,
