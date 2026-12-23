@@ -246,6 +246,7 @@ function nodeHtml(node) {
   const hasKids = kids.length > 0
   const collapsed = state.collapsed.has(node.id)
   const done = node.status === 'done'
+  const isRunning = node.status === 'working'
   const isWait = node.status === 'waiting' || node.status === 'blocked'
   const isHold = node.status === 'waiting_external'
   const flashing = state.flash && state.flash.id === node.id && Date.now() < state.flash.until
@@ -271,7 +272,7 @@ function nodeHtml(node) {
     actions = `<div class="actions">${viewBtn}${closeBtn}</div>`
   }
 
-  const rowCls = `row${done ? ' is-done' : ''}${isWait ? ' is-wait' : ''}${isHold ? ' is-hold' : ''}${flashing ? ' flash' : ''}`
+  const rowCls = `row${done ? ' is-done' : ''}${isRunning ? ' is-run' : ''}${isWait ? ' is-wait' : ''}${isHold ? ' is-hold' : ''}${flashing ? ' flash' : ''}`
   const nodeCls = `node kind-${esc(node.kind)}${collapsed ? ' is-collapsed' : ''}${done ? ' is-done-node' : ''}`
   const aria = hasKids ? ` role="treeitem" aria-expanded="${collapsed ? 'false' : 'true'}"` : ' role="treeitem"'
   const kidsHtml = hasKids

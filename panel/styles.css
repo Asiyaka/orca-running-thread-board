@@ -26,6 +26,8 @@
   --rtb-row-hold: #7086c9;
   --rtb-tint-base: 12%;
   --rtb-tint-hover: 18%;
+  --rtb-tint-run: 23%;
+  --rtb-tint-run-hover: 30%;
   --rtb-tint-done: 5.5%;
   --rtb-tint-wait: 12%;
   --rtb-tint-wait-hover: 18%;
@@ -48,6 +50,8 @@ html.light {
   --rtb-row-hold: #5b6fb8;
   --rtb-tint-base: 6.2%;
   --rtb-tint-hover: 10.5%;
+  --rtb-tint-run: 13%;
+  --rtb-tint-run-hover: 18%;
   --rtb-tint-done: 2.8%;
   --rtb-tint-wait: 6.5%;
   --rtb-tint-wait-hover: 10.5%;
@@ -211,8 +215,16 @@ body {
 .node > .row:hover {
   background: color-mix(in srgb, var(--type-c, var(--rtb-fg)) var(--rtb-tint-hover), transparent);
 }
-/* Waiting rows override the type tint with the amber band; external waiting keeps
-   a calm blue-gray hold tint; finished rows keep only a faint tint. */
+/* Running rows deepen the type tint (session teal, worker rose, bot indigo) so live
+   work stands out from queued rows. Waiting rows override the type tint with the
+   amber band; external waiting keeps a calm blue-gray hold tint; finished rows keep
+   only a faint tint. */
+.node > .row.is-run {
+  background: color-mix(in srgb, var(--type-c, var(--rtb-border)) var(--rtb-tint-run), transparent);
+}
+.node > .row.is-run:hover {
+  background: color-mix(in srgb, var(--type-c, var(--rtb-fg)) var(--rtb-tint-run-hover), transparent);
+}
 .node > .row.is-wait {
   background: color-mix(in srgb, var(--rtb-row-wait) var(--rtb-tint-wait), transparent);
 }

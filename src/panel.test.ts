@@ -86,6 +86,10 @@ test('panel renders a close button for every dismissible status and keeps pseudo
     assert.ok(html.includes('data-action="close"'), `close button missing for ${status}`)
     assert.ok(html.includes('>关闭</button>'), `close label missing for ${status}`)
   }
+  assert.ok((result.rendered.working as string).includes(' is-run'), 'working rows must deepen the type tint with is-run')
+  for (const status of ['waiting', 'waiting_external', 'queued', 'done']) {
+    assert.ok(!(result.rendered[status] as string).includes('is-run'), `${status} rows must not use the running tint`)
+  }
   assert.ok(result.bot.includes('data-action="close"'), 'Bot root close button missing')
   assert.ok(!result.pseudo.includes('data-action="close"'), 'pseudo root must stay non-dismissible')
   assert.ok(!result.pseudo.includes('data-action="view"'), 'pseudo root must stay non-viewable')
