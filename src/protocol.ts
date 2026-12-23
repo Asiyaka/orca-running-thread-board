@@ -3,12 +3,20 @@
 export type NodeKind = 'bot' | 'pseudo' | 'session' | 'worker'
 export type NodeStatus = 'working' | 'waiting' | 'waiting_external' | 'queued' | 'done'
 
+/** The open Orca item that explains a session's wait note, addressable in the board. */
+export type WaitItemTarget = {
+  botId: string
+  number: number
+}
+
 export type BoardViewNode = {
   id: string
   kind: NodeKind
   name: string
   status: NodeStatus
   waitNote?: string | null
+  /** Open Orca item shown in waitNote (click to open its session and sidebar item). */
+  waitItem?: WaitItemTarget | null
   /** Session location: Home Chat / 群聊 · … / workspace · … */
   where?: string | null
   /** Session/Worker agent label: `<provider> · <model>`, `<provider>` or `<model>` */
@@ -55,6 +63,8 @@ export type BoardViewResponse = {
   kind?: NodeKind
 }
 
+export type BoardOpenItemResponse = BoardViewResponse
+
 export type BoardDismissResponse = {
   ok: boolean
   message?: string
@@ -67,6 +77,7 @@ declare module 'orca' {
   interface PluginRequests {
     'board.get': { input?: Record<string, never> | undefined; output: BoardGetResponse }
     'board.view': { input: { id: string }; output: BoardViewResponse }
+    'board.openItem': { input: { id: string }; output: BoardOpenItemResponse }
     'board.dismiss': { input: { id: string }; output: BoardDismissResponse }
   }
 }

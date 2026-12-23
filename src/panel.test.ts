@@ -18,24 +18,38 @@ function loadPanel() {
   const els: Record<string, ReturnType<typeof makeEl>> = {
     head: makeEl(), warn: makeEl(), tree: makeEl(), foot: makeEl(), toast: makeEl(),
   }
+  const listeners: Record<string, Array<(event: any) => void>> = {}
+  const requests: Array<{ name: string; input: any }> = []
   const context: any = {
     console,
     setTimeout,
     clearTimeout,
     setInterval: () => 0,
     clearInterval() {},
-    window: { addEventListener() {} },
+    window: {
+      addEventListener() {},
+      orca: {
+        plugin: {
+          request: async (name: string, input: any) => {
+            requests.push({ name, input })
+            return { ok: true, message: `已打开 ${input?.id ?? ''}` }
+          },
+        },
+      },
+    },
     document: {
       visibilityState: 'hidden',
       getElementById: (id: string) => els[id] ?? null,
       documentElement: { classList: { add() {}, remove() {} } },
-      addEventListener() {},
+      addEventListener(type: string, fn: (event: any) => void) {
+        (listeners[type] ||= []).push(fn)
+      },
       querySelectorAll() { return [] },
     },
   }
   vm.createContext(context)
   vm.runInContext(source, context, { filename: 'panel/app.js' })
-  return { context, els }
+  return { context, els, listeners, requests }
 }
 
 test('panel renders a close button for every dismissible status and keeps pseudo non-dismissible', () => {
@@ -161,5 +175,45 @@ test('panel bolds agent/model text, keeps other sub parts plain and colors actio
   assert.ok(result.session.includes('class="btn btn-close"'))
   assert.ok(!result.escaped.includes('<img'), 'agent label must stay escaped')
   assert.ok(result.escaped.includes('&lt;img src=x onerror=1&gt;'))
+})
+
+test('panel links the concrete Item #N in wait notes and opens its session + sidebar item on click', async () => {
+  const { context, listeners, requests } = loadPanel()
+  const html = vm.runInContext(`(() => ({
+    held: nodeHtml({
+      id: 'session:item', kind: 'session', name: 'SDLC v3 流程复盘与优化建议', status: 'waiting_external',
+      waitNote: '等待中 Item #199 · Batch A–E 已全部装 live',
+      waitItem: { botId: 'bot-dev', number: 199 },
+      canView: true, canDismiss: true, children: [],
+    }),
+    plain: nodeHtml({
+      id: 'session:plain', kind: 'session', name: '普通等待', status: 'waiting',
+      waitNote: '等你处理 Item #300', canView: true, canDismiss: true, children: [],
+    }),
+  }))()`, context)
+  assert.ok(html.held.includes('class="wait-item-link"'), 'Item #N must render as a clickable link')
+  assert.ok(html.held.includes('data-action="open-item" data-id="session:item"'), 'item link must target the node')
+  assert.ok(html.held.includes('>Item #199</button>'), 'concrete Item #N must be linked')
+  assert.ok(!html.held.includes('data-view='), 'row itself must not be a click target')
+  assert.ok(!html.plain.includes('data-action="open-item"'), 'notes without item metadata stay plain text')
+
+  vm.runInContext(`applySnapshot({
+    generatedAt: 1,
+    stats: { liveSessions: 1, runningWorkers: 0, queuedWorkers: 0, waiting: 0, waitingExternal: 1 },
+    roots: [{
+      id: 'session:item', kind: 'session', name: 'SDLC v3 流程复盘与优化建议', status: 'waiting_external',
+      waitNote: '等待中 Item #199 · Batch A–E 已全部装 live',
+      waitItem: { botId: 'bot-dev', number: 199 }, createdAt: 1,
+      canView: true, canDismiss: true, children: [],
+    }],
+  })`, context)
+
+  const click = listeners.click?.[0]
+  assert.ok(click, 'click listener missing')
+  const fakeLink = { dataset: { action: 'open-item', id: 'session:item' } }
+  click({ target: { closest: (selector: string) => selector.includes('[data-action]') ? fakeLink : null } })
+  await new Promise((resolve) => setTimeout(resolve, 0))
+  assert.ok(requests.some((r) => r.name === 'board.openItem' && r.input.id === 'session:item'), 'item click must call board.openItem')
+  assert.ok(!requests.some((r) => r.name === 'board.view'), 'item click must not call board.view')
 })
 

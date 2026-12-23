@@ -48,6 +48,7 @@ test('worker registers board handlers and answers get/view/dismiss through them'
   const opener = {
     async openBotChat(params: any) { openerCalls.push({ kind: 'chat', params }); return { opened: true } },
     async activateWorktree(params: any) { openerCalls.push({ kind: 'worktree', params }); return { ok: true } },
+    async openBotItem(params: any) { openerCalls.push({ kind: 'item', params }); return { opened: true } },
   }
 
   activateWith(fakeOrca, {
@@ -58,9 +59,10 @@ test('worker registers board handlers and answers get/view/dismiss through them'
     log: () => {},
   })
 
-  assert.deepEqual([...handlers.keys()].sort(), ['board.dismiss', 'board.get', 'board.view'])
+  assert.deepEqual([...handlers.keys()].sort(), ['board.dismiss', 'board.get', 'board.openItem', 'board.view'])
   const get = handlers.get('board.get')!
   const view = handlers.get('board.view')!
+  const openItem = handlers.get('board.openItem')!
   const dismiss = handlers.get('board.dismiss')!
 
   const first = await get()
@@ -95,6 +97,10 @@ test('worker registers board handlers and answers get/view/dismiss through them'
   const bad = await view({ id: 'session:nope' })
   assert.equal(bad.ok, false)
   assert.ok((bad.error ?? '').includes('找不到该节点'))
+
+  const missingItem = await openItem({ id: 'session:sess-1' })
+  assert.equal(missingItem.ok, false)
+  assert.ok((missingItem.error ?? '').includes('没有可跳转'))
 
   deactivate()
 })

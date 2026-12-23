@@ -48,7 +48,7 @@ function fakeStorage(initial: Record<string, any> = {}) {
   }
 }
 
-function fakeOpener(options: { failChat?: string; failWorktree?: string } = {}) {
+function fakeOpener(options: { failChat?: string; failWorktree?: string; failItem?: string } = {}) {
   const calls: Array<{ kind: string; params: any }> = []
   return {
     calls,
@@ -61,6 +61,11 @@ function fakeOpener(options: { failChat?: string; failWorktree?: string } = {}) 
       calls.push({ kind: 'worktree', params })
       if (options.failWorktree) throw new Error(options.failWorktree)
       return { ok: true }
+    },
+    async openBotItem(params: any) {
+      calls.push({ kind: 'item', params })
+      if (options.failItem) throw new Error(options.failItem)
+      return { opened: true }
     },
   }
 }
@@ -371,6 +376,64 @@ test('board.view opens bots, bot sessions, direct sessions and workers; failures
   assert.equal(invalid.ok, false)
   const pseudo = await service.view({ id: 'pseudo:workspaces' })
   assert.equal(pseudo.ok, false)
+})
+
+test('board.openItem opens the corresponding session and the Orca sidebar item deep link', async () => {
+  const now = 6_500_000
+  const storage = fakeStorage()
+  const opener = fakeOpener()
+  const observation = makeObservation({
+    bots: [observedBot()],
+    sessions: [observedSession('sess-item', {
+      name: 'SDLC v3 流程复盘与优化建议',
+      chatId: 'chat-item',
+      botId: 'bot-dev',
+      botName: '开发工程师',
+      status: 'waiting_external',
+      waitNote: '等待中 Item #199 · Batch A–E 已全部装 live',
+      waitItem: { botId: 'bot-dev', number: 199 },
+    })],
+  })
+  const service = createBoardService({
+    orca: fakeOrca(storage),
+    collector: scriptedCollector([observation]),
+    opener,
+    now: () => now,
+    ttlMs: 0,
+    log: () => {},
+  })
+  const snapshot = await service.get()
+  assert.equal(snapshot.ok, true)
+  const session = snapshot.snapshot.roots[0].children[0]
+  assert.deepEqual(session.waitItem, { botId: 'bot-dev', number: 199 })
+
+  const opened = await service.openItem({ id: 'session:sess-item' })
+  assert.equal(opened.ok, true)
+  assert.ok((opened.message ?? '').includes('Item #199'))
+  assert.deepEqual(opener.calls, [
+    { kind: 'chat', params: { chatId: 'chat-item', botName: '开发工程师', focus: true } },
+    { kind: 'item', params: { botId: 'bot-dev', itemNumber: 199 } },
+  ])
+
+  // A node with no item target cannot open an item link.
+  const noItem = await service.openItem({ id: 'bot:bot-dev' })
+  assert.equal(noItem.ok, false)
+  assert.ok((noItem.error ?? '').includes('没有可跳转'))
+
+  // Failures report useful text and still attempt both targets.
+  const failService = createBoardService({
+    orca: fakeOrca(fakeStorage()),
+    collector: scriptedCollector([observation]),
+    opener: fakeOpener({ failChat: 'chat gone', failItem: 'deep link rejected' }),
+    now: () => now,
+    ttlMs: 0,
+    log: () => {},
+  })
+  await failService.get()
+  const failed = await failService.openItem({ id: 'session:sess-item' })
+  assert.equal(failed.ok, false)
+  assert.ok((failed.error ?? '').includes('打开对应会话失败'))
+  assert.ok((failed.error ?? '').includes('打开 Item #199 失败'))
 })
 
 test('board.view falls back to workspace and returns errors instead of throwing', async () => {

@@ -83,6 +83,7 @@ export function observedSession(orcaSessionId: string, overrides: Partial<Observ
     activityAt: null,
     status: 'working',
     waitNote: null,
+    waitItem: null,
     agent: 'pi',
     model: null,
     workspace: '开发工程师',
