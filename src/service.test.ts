@@ -1,7 +1,7 @@
 // Service/handler tests with fake storage, collector, opener and host.
 import { assert, test } from 'orca/testing'
 import { createBoardService } from './service.ts'
-import { STORAGE_KEY, createEmptyState, reconcile } from './board.ts'
+import { STORAGE_KEY, createEmptyState, dismissNode, reconcile } from './board.ts'
 import type { Observation } from './collector.ts'
 import { makeObservation, observedBot, observedSession, observedWorker } from './fixtures.ts'
 
@@ -11,12 +11,15 @@ function scriptedCollector(script: ScriptItem[]) {
   let calls = 0
   let index = 0
   let trackedIds: unknown = null
+  let hiddenIds: unknown = null
   return {
     calls: () => calls,
     trackedSessionIds: () => trackedIds,
-    async collect(hints?: unknown, trackedSessionIds?: unknown): Promise<Observation> {
+    hiddenSessionIds: () => hiddenIds,
+    async collect(hints?: unknown, trackedSessionIds?: unknown, hiddenSessionIds?: unknown): Promise<Observation> {
       calls += 1
       trackedIds = trackedSessionIds
+      hiddenIds = hiddenSessionIds
       const item = script[Math.min(index, script.length - 1)]
       index += 1
       if (item instanceof Error) throw item
@@ -587,4 +590,48 @@ test('board.get passes tracked session ids and backfills finished-session create
   assert.equal(session.status, 'done')
   assert.equal(session.createdAt, now - 50_000)
   assert.equal(storage.data[STORAGE_KEY].nodes['session:sess-old'].createdAt, now - 50_000)
+})
+
+test('board.get passes effectively dismissed session ids (own or dismissed ancestor) to collector', async () => {
+  const now = 12_000_000
+  const storage = fakeStorage()
+  const active = activeObs(now)
+  const finished = makeObservation({ bots: [observedBot()], sessions: [], workers: [] })
+  const collector = scriptedCollector([active, finished, finished])
+  const service = createBoardService({
+    orca: fakeOrca(storage),
+    collector,
+    opener: fakeOpener(),
+    now: () => now,
+    ttlMs: 0,
+    log: () => {},
+  })
+  await service.get()
+  assert.deepEqual(collector.hiddenSessionIds(), [])
+
+  // Own dismissal of a finished session passes its id as hidden.
+  const dismissed = await service.dismiss({ id: 'session:sess-1' })
+  assert.equal(dismissed.ok, true)
+  await service.get()
+  assert.deepEqual(collector.trackedSessionIds(), ['sess-1'])
+  assert.deepEqual(collector.hiddenSessionIds(), ['sess-1'])
+
+  // A session hidden only by a dismissed Bot-root ancestor is also passed (legacy state shape).
+  let rootDismissed = dismissNode(reconcile(createEmptyState(0), active, now).state, 'bot:bot-dev', now + 1_000).state
+  const legacy = JSON.parse(JSON.stringify(rootDismissed))
+  delete legacy.dismissed['session:sess-1']
+  delete legacy.dismissed['worker:w1']
+  rootDismissed = legacy
+  const ancestorStorage = fakeStorage({ [STORAGE_KEY]: rootDismissed })
+  const ancestorCollector = scriptedCollector([finished])
+  const ancestorService = createBoardService({
+    orca: fakeOrca(ancestorStorage),
+    collector: ancestorCollector,
+    opener: fakeOpener(),
+    now: () => now + 2_000,
+    ttlMs: 0,
+    log: () => {},
+  })
+  await ancestorService.get()
+  assert.deepEqual(ancestorCollector.hiddenSessionIds(), ['sess-1'])
 })

@@ -75,15 +75,15 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
   - 活跃行悬停 / 聚焦时显示，已完成行常显；点击成功会闪烁该行。
 - **Item #N 跳转**：等待备注里的 `Item #N`（「等你处理 Item #199」/「等待中 Item #199」）是可点击链接；点击后先跳转到对应会话，再通过 Orca 深链 `orca://bot/<botId>?botItem=<N>` 在右侧栏打开对应 Item 事项。Bot 侧会话同时保留「查看」按钮。
 - **关闭**：Bot 根、会话、Worker 无论处于运行中 / 等你处理 / 等待中 / 排队中 / 已完成，都显示关闭按钮（活跃 / 等待行悬停或聚焦时显示，已完成行常显）；点击立即把该节点整棵子树从看板隐藏，**不影响 Orca 真实任务**；隐藏状态持久化。「直接工作区（非 Bot）」伪根是容器，仍不可关闭。
-  - 隐藏节点仍保留在内部状态并随数据刷新更新状态 / 等待原因 / 创建时间 / 活动时间，只是不出现在快照里；重复相同的活跃刷新不会弹回。
+  - 隐藏节点仍保留在内部状态并随数据刷新更新状态 / 等待原因 / 创建时间 / 活动时间，只是不出现在快照里；重复相同的活跃刷新不会弹回。对已跟踪且被隐藏（或祖先被关闭）的会话，即使当前 `agent list` 里已是 `done` 或缺失，收集器仍只为这些 id 附带轻量 done-only 活动元数据（`activityAt = max(agent.updatedAt, chat.lastActivityAt)`，缺失 agent 时尽力回退已加载 chat 的 `lastActivityAt`），用于更新已有隐藏节点的活动时间 / agent / 模型等元数据；这类 done 观测不会被当成运行中、不会新建节点，也不会回填从未跟踪过的历史会话。
   - 关闭时会把当前状态与活动时间写入 dismissal baseline（`{ at, status, activityAt }`），整棵隐藏子树各自保留基线；会话活动时间 `activityAt = max(agent.updatedAt, chat.lastActivityAt)`。
   - 重新出现（清除该节点及祖先路径的隐藏记录，重新按创建时间正序展示；子树中各自有隐藏墓碑的旧节点仍保持隐藏）：
     - 已完成 → 任意活跃状态（运行中 / 等你处理 / 等待中 / 排队中）；
     - 隐藏节点恢复运行：等你处理 / 等待中 / 排队中 → 运行中；
     - 隐藏的等你处理 / 等待中节点出现新的等待原因或 item（备注变化，例如新 Item # 或 waiting_external ↔ needs_you）；
-    - 关闭时处于非运行状态（等你处理 / 等待中 / 已完成）的会话，观察到新的 `activityAt` 严格晚于关闭时基线（例如关闭后收到新消息/agent 新回复）；隐藏等待会话在 Bot 根被关闭时也会带回整条祖先路径；
+    - 关闭时处于非运行状态（等你处理 / 等待中 / 已完成）的会话，观察到新的 `activityAt` 严格晚于关闭时基线（例如关闭后收到新消息/agent 新回复）；即使重新对话后任务已经结束、没有任何轮询抓到 `working`，后续 done-only 观测携带更晚 `activityAt` 也会让它以「已完成」复活；隐藏等待会话在 Bot 根被关闭时也会带回整条祖先路径；
     - 被隐藏的父节点子树里新出现活跃任务节点（新 session id 或新 Worker dispatch id）。
-  - 不应弹回：仍是相同状态/相同等待备注/相同活动的重复刷新；关闭时正在运行的任务即使 `updatedAt` 持续前进也不弹回，运行中 → 已完成、运行中 → 等你处理 / 等待中保持隐藏（完成/转等待时会把基线状态和活动时间更新到该停止点，之后的新活动或后续真正新的一轮才可复活）；等你处理 / 等待中 / 排队中 → 已完成。
+  - 不应弹回：仍是相同状态/相同等待备注/相同活动的重复刷新；关闭时正在运行的任务即使 `updatedAt` 持续前进也不弹回，运行中 → 已完成、运行中 → 等你处理 / 等待中保持隐藏（完成/转等待时会把基线状态和活动时间更新到该停止点，包括 done-only 完成观测本身不会复活；之后的新活动或后续真正新的一轮才可复活）；等你处理 / 等待中 / 排队中 → 已完成。
   - 隐藏状态跨 worker 重启有效（保留隐藏节点的上一条状态用于判断转换；兼容旧版仅时间戳的 `dismissed` 记录：按当前节点状态推断 baseline 状态、把 dismissed 时间戳作为 baseline 活动时间，因此旧关闭的等待/等待中会话若之后有新活动会立即复活，而旧关闭的运行中/已完成节点不会被误判）；空快照不显示空 Bot / 伪根；隐藏墓碑 30 天后连同隐藏节点清理；已完成节点有数量上限。
 - **过滤按钮**（头部，紧邻全部折叠按钮左侧）：漏斗图标；关闭时 `title` 为 `只看运行中、等待中与等你处理`，点击开启后只显示 `working` / `waiting`（含 blocked）/ `waiting_external` 节点并保留可见节点的祖先链、剪掉空分支，同时清除折叠状态让匹配节点直接可见，按钮高亮并显示 `aria-pressed="true"`；再次点击恢复完整树（包含未关闭的已完成节点）并恢复之前的折叠状态。过滤为空时显示「没有运行中、等待中或等你处理的任务 / 关掉过滤可查看其他节点」。过滤是面板本地状态，头部计数仍为全量统计。
 - 头部还有：实时计数 `X 会话 · Y Worker 在跑 [· Z 排队] [· W 等待中]`、`N 个等你处理` 琥珀 chip（仅 >0 时显示，只统计等你处理不含等待中）、过滤按钮、全部折叠 / 展开按钮、图例（运行中 / 等待中 / 等你处理 / 排队中 / 已完成）。底部为只读与关闭语义说明。
@@ -95,7 +95,7 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
 - `orca bot list --json`：Bot 名称、id、agent。
 - `orca bot chats --bot <name> --all --json`：chat 标题、Home Chat、群聊、`lastActivityAt` 等（只为有活跃工作或带开放 `needs_you`/`waiting` item 的 Bot 按需拉取并缓存）。
 - `orca bot item list --bot <name> --status needs_you,waiting,in_progress --limit 100 [--cursor <c>] --json`：每个 Bot 的开放 `needs_you` / `waiting` / `in_progress` item（读取 `number` / `status` / `title` / `chat.id` / `chat.title` / `wait.text` / `wait.at` / `updatedAt`，分页安全最多 5 页/500 条）。启动时先对全部 Bot 做一次初始扫描；之后有活跃会话/Worker 或缓存中带开放 `needs_you`/`waiting`/`in_progress` item 的「热」Bot 约每 15 秒刷新，其余空闲 Bot 约每 2 分钟刷新，单 Bot 请求 single-flight；失败时记一次日志/警告并保留上次缓存，不阻塞其他数据。`planned` / closed 等其他状态不纳入。
-- `orca agent list --json`：活跃 agent 会话（含 `updatedAt` 用于计算会话 `activityAt = max(agent.updatedAt, chat.lastActivityAt)`）；worker 的 assignee 会话（来自 `resource.endpointIncarnation` / dispatch）不会误显示为普通会话。
+- `orca agent list --json`：活跃 agent 会话（含 `updatedAt` 用于计算会话 `activityAt = max(agent.updatedAt, chat.lastActivityAt)`）；对已跟踪且被隐藏/祖先被关闭的会话 id，另收集其 done/缺失 agent 的轻量活动元数据并只更新已有隐藏节点；从不跟踪的 done 会话不会进入看板。worker 的 assignee 会话（来自 `resource.endpointIncarnation` / dispatch）不会误显示为普通会话。
 - `orca worktree ps --limit 300 --json`：通过 worktree 的 `bot` / `botHome` 字段辅助映射 Bot 与工作区。
 - `orca orchestration worker-list --limit 100 --full [--cursor] --json`：分页最多检查最近 400 个 Worker，只保留活跃 Worker。
 - `orca orchestration dispatch-show --task <taskId> --json --full`：只为新出现的活跃 Worker 取一次，并随节点持久化；得到 `creator_orca_session_id` / `creator_dispatch_id` / `assignee_orca_session_id` / 派发时间。

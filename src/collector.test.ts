@@ -1383,3 +1383,161 @@ test('collector reports session activityAt as max of agent updatedAt and chat la
   assert.ok(direct)
   assert.equal(direct.activityAt, 1797937319999)
 })
+
+test('done observations are emitted only for tracked hidden sessions and never as active sessions', () => {
+  const chats = CHATS.map((entry) => entry.chat.id === 'chat-task-dev'
+    ? { ...entry, chat: { ...entry.chat, lastActivityAt: 1797937319573 } }
+    : entry)
+  const observation = buildObservation({
+    now: 2_000_000,
+    bots: [BOT_DEV],
+    chats,
+    agents: [
+      agent({
+        orcaSessionId: 'chat-task-dev', state: 'done', worktreeId: 'folder:bot-dev',
+        title: '开发工程师', updatedAt: 1797937319000,
+      }),
+      agent({
+        orcaSessionId: 'untracked-done', state: 'done', worktreeId: 'folder:bot-dev',
+        title: '开发工程师', updatedAt: 1797937319999,
+      }),
+      agent({
+        orcaSessionId: 'sess-direct-active', state: 'working', worktreeId: 'folder:direct',
+        workspace: 'direct-ws', title: '直接会话', updatedAt: 1797937319999,
+      }),
+    ],
+    worktrees: WORKTREES,
+    workers: [],
+    hiddenSessionIds: ['chat-task-dev'],
+  })
+
+  // Only the tracked hidden done session is emitted, as hidden metadata (never active).
+  assert.deepEqual(observation.sessions.map((session) => session.orcaSessionId), ['sess-direct-active'])
+  assert.ok(!observation.sessions.some((session) => session.orcaSessionId === 'chat-task-dev'))
+  assert.ok(!observation.sessions.some((session) => session.orcaSessionId === 'untracked-done'))
+  assert.equal(observation.hiddenSessions?.length, 1)
+  const hidden = observation.hiddenSessions?.[0]
+  assert.ok(hidden)
+  assert.equal(hidden.orcaSessionId, 'chat-task-dev')
+  assert.equal(hidden.activityAt, 1797937319573)
+  assert.equal(hidden.agent, 'pi')
+  assert.equal(hidden.name, '修复登录问题')
+  assert.equal(hidden.botName, '开发工程师')
+  assert.equal(hidden.chatId, 'chat-task-dev')
+  assert.ok(!observation.hiddenSessions?.some((entry) => entry.orcaSessionId === 'untracked-done'))
+})
+
+test('hidden done metadata includes model info, missing agents fall back to chat activity, open items stay active', () => {
+  const chats = CHATS.map((entry) => entry.chat.id === 'chat-task-dev'
+    ? { ...entry, chat: { ...entry.chat, lastActivityAt: 1797937319573 } }
+    : entry)
+  const doneAgent = agent({
+    orcaSessionId: 'chat-task-dev', state: 'done', worktreeId: 'folder:bot-dev',
+    title: '开发工程师', updatedAt: 1797937319000,
+  })
+
+  // Provider/model from session DB is carried on the hidden observation.
+  const withModel = buildObservation({
+    now: 2_000_000,
+    bots: [BOT_DEV],
+    chats,
+    agents: [doneAgent],
+    worktrees: WORKTREES,
+    workers: [],
+    sessionModels: { 'chat-task-dev': { provider: 'pi', model: 'deepseek-v4', createdAt: 123 } },
+    hiddenSessionIds: ['chat-task-dev', 'missing-no-chat'],
+  })
+  assert.equal(withModel.hiddenSessions?.length, 1)
+  assert.equal(withModel.hiddenSessions?.[0].agent, 'pi')
+  assert.equal(withModel.hiddenSessions?.[0].model, 'deepseek-v4')
+  assert.equal(withModel.hiddenSessions?.[0].activityAt, 1797937319573)
+
+  // Missing agent entry: best-effort chat lastActivityAt, no crash, unknown chats skipped.
+  const missingAgent = buildObservation({
+    now: 2_000_000,
+    bots: [BOT_DEV],
+    chats,
+    agents: [],
+    worktrees: WORKTREES,
+    workers: [],
+    hiddenSessionIds: ['chat-task-dev', 'missing-no-chat'],
+  })
+  assert.equal(missingAgent.hiddenSessions?.length, 1)
+  assert.equal(missingAgent.hiddenSessions?.[0].orcaSessionId, 'chat-task-dev')
+  assert.equal(missingAgent.hiddenSessions?.[0].activityAt, 1797937319573)
+  assert.equal(missingAgent.hiddenSessions?.[0].name, '修复登录问题')
+  assert.equal(missingAgent.sessions.length, 0)
+
+  // A hidden session with an open waiting/in_progress item keeps normal active semantics.
+  const withOpenItem = buildObservation({
+    now: 2_000_000,
+    bots: [BOT_DEV],
+    chats,
+    agents: [doneAgent],
+    worktrees: WORKTREES,
+    workers: [],
+    botItems: [{
+      status: 'waiting', botId: 'bot-dev', botName: '开发工程师', number: 222,
+      title: '等待中', chatId: 'chat-task-dev', chatTitle: '修复登录问题',
+      updatedAt: 1797937319573, waitText: '等租约', waitAt: 1797937319573,
+    }],
+    hiddenSessionIds: ['chat-task-dev'],
+  })
+  assert.equal(withOpenItem.hiddenSessions?.length, 0)
+  const openSession = withOpenItem.sessions.find((session) => session.orcaSessionId === 'chat-task-dev')
+  assert.ok(openSession)
+  assert.equal(openSession.status, 'waiting_external')
+})
+
+test('live collector loads chats/models for hidden done sessions and reports chat activity', async () => {
+  const chats = CHATS.map((entry) => entry.chat.id === 'chat-task-dev'
+    ? { ...entry, chat: { ...entry.chat, lastActivityAt: 1797937319573 } }
+    : entry)
+  const botChatCalls: string[] = []
+  const modelCalls: string[][] = []
+  const fakeCli = {
+    async run(command: string, params?: any) {
+      switch (command) {
+        case 'botList': return { bots: [BOT_DEV] }
+        case 'worktreePs': return { worktrees: WORKTREES }
+        case 'agentList': return {
+          agents: [agent({
+            orcaSessionId: 'chat-task-dev', state: 'done', worktreeId: 'folder:bot-dev',
+            title: '开发工程师', updatedAt: 1797937319000,
+          })],
+        }
+        case 'workerList': return { workers: [], nextCursor: null }
+        case 'botChats':
+          botChatCalls.push(String(params?.name))
+          return { chats: params?.name === '开发工程师' ? chats.filter((entry) => entry.botName === '开发工程师').map((entry) => entry.chat) : [] }
+        case 'botItems': return { items: [] }
+        default: return {}
+      }
+    },
+    async openBotChat() { return { opened: true } },
+    async activateWorktree() { return { ok: true } },
+  }
+  const fakeReader = {
+    async get(ids: string[]) {
+      modelCalls.push(ids.slice().sort())
+      return { 'chat-task-dev': { provider: 'pi', model: 'deepseek-v4', createdAt: 123 } }
+    },
+  }
+  const collector = createLiveCollector({
+    cli: fakeCli as any,
+    sessionModelReader: fakeReader,
+    now: () => 2_000_000,
+    log: () => {},
+  })
+  const observation = await collector.collect({}, [], ['chat-task-dev'])
+  assert.ok(botChatCalls.includes('开发工程师'))
+  assert.ok(modelCalls.some((ids) => ids.includes('chat-task-dev')))
+  assert.equal(observation.sessions.length, 0)
+  assert.equal(observation.hiddenSessions?.length, 1)
+  const hidden = observation.hiddenSessions?.[0]
+  assert.ok(hidden)
+  assert.equal(hidden.orcaSessionId, 'chat-task-dev')
+  assert.equal(hidden.activityAt, 1797937319573)
+  assert.equal(hidden.agent, 'pi')
+  assert.equal(hidden.model, 'deepseek-v4')
+})

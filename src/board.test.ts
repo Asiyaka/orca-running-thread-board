@@ -10,7 +10,7 @@ import {
   workerHints,
 } from './board.ts'
 import type { Observation } from './collector.ts'
-import { makeObservation, observedBot, observedSession, observedWorker } from './fixtures.ts'
+import { makeObservation, observedBot, observedHiddenSession, observedSession, observedWorker } from './fixtures.ts'
 import type { BoardSnapshot, BoardViewNode } from './protocol.ts'
 
 function findNode(snapshot: BoardSnapshot, id: string): BoardViewNode | null {
@@ -1174,4 +1174,224 @@ test('legacy numeric dismissal entries migrate to baseline records and revive on
     at: base + 5_000, status: 'waiting', activityAt: base + 5_000,
   })
   assert.equal(round.dismissed['bot:bot-dev'], undefined)
+})
+
+test('dismissed done session revives when a later done-only observation has newer activity', () => {
+  const base = 54_000_000
+  let state = reconcile(createEmptyState(0), makeObservation({
+    bots: [observedBot()],
+    sessions: [observedSession('sess-1', { createdAt: base - 50_000, activityAt: base - 10_000 })],
+    workers: [],
+  }), base).state
+  state = reconcile(state, makeObservation({ bots: [observedBot()], sessions: [], workers: [] }), base + 1_000).state
+  assert.equal(state.nodes['session:sess-1'].status, 'done')
+  const hidden = dismissNode(state, 'session:sess-1', base + 2_000)
+  assert.deepEqual(hidden.state.dismissed['session:sess-1'], {
+    at: base + 2_000, status: 'done', activityAt: base - 10_000,
+  })
+  state = hidden.state
+  assert.deepEqual(buildSnapshot(state, base + 2_000).roots, [])
+
+  // Same activity keeps it hidden.
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()], sessions: [], workers: [],
+    hiddenSessions: [observedHiddenSession('sess-1', { activityAt: base - 10_000 })],
+  }), base + 2_500).state
+  assert.ok(state.dismissed['session:sess-1'])
+  assert.deepEqual(buildSnapshot(state, base + 2_500).roots, [])
+
+  // No poll ever saw it working: a done-only observation newer than the baseline revives it as done.
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()], sessions: [], workers: [],
+    hiddenSessions: [observedHiddenSession('sess-1', { activityAt: base + 5_000, agent: 'pi', model: 'm1' })],
+  }), base + 3_000).state
+  assert.equal(state.dismissed['session:sess-1'], undefined)
+  assert.equal(state.nodes['session:sess-1'].status, 'done')
+  assert.equal(state.nodes['session:sess-1'].active, false)
+  assert.equal(state.nodes['session:sess-1'].activityAt, base + 5_000)
+  assert.equal(state.nodes['session:sess-1'].agentLabel, 'pi · m1')
+  const snapshot = buildSnapshot(state, base + 3_000)
+  const root = snapshot.roots.find((node) => node.id === 'bot:bot-dev')
+  assert.ok(root)
+  assert.equal(root.status, 'done')
+  const session = findNode(snapshot, 'session:sess-1')
+  assert.ok(session)
+  assert.equal(session.status, 'done')
+})
+
+test('dismissed Bot root revives when a hidden descendant done observation has newer activity', () => {
+  const base = 55_000_000
+  let state = reconcile(createEmptyState(0), makeObservation({
+    bots: [observedBot()],
+    sessions: [observedSession('sess-desc', { createdAt: base - 50_000, activityAt: base - 10_000 })],
+    workers: [],
+  }), base).state
+  state = reconcile(state, makeObservation({ bots: [observedBot()], sessions: [], workers: [] }), base + 1_000).state
+  const hidden = dismissNode(state, 'bot:bot-dev', base + 2_000)
+  assert.equal(hidden.changed, true)
+  assert.ok(hidden.state.dismissed['bot:bot-dev'])
+  assert.deepEqual(hidden.state.dismissed['session:sess-desc'], {
+    at: base + 2_000, status: 'done', activityAt: base - 10_000,
+  })
+  state = hidden.state
+  assert.deepEqual(buildSnapshot(state, base + 2_000).roots, [])
+
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()], sessions: [], workers: [],
+    hiddenSessions: [observedHiddenSession('sess-desc', { activityAt: base - 10_000 })],
+  }), base + 2_500).state
+  assert.ok(state.dismissed['bot:bot-dev'])
+  assert.ok(state.dismissed['session:sess-desc'])
+
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()], sessions: [], workers: [],
+    hiddenSessions: [observedHiddenSession('sess-desc', { activityAt: base + 6_000 })],
+  }), base + 3_000).state
+  assert.equal(state.dismissed['bot:bot-dev'], undefined)
+  assert.equal(state.dismissed['session:sess-desc'], undefined)
+  const snapshot = buildSnapshot(state, base + 3_000)
+  assert.equal(snapshot.roots.length, 1)
+  assert.equal(snapshot.roots[0].id, 'bot:bot-dev')
+  assert.equal(snapshot.roots[0].children[0].id, 'session:sess-desc')
+  assert.equal(snapshot.roots[0].children[0].status, 'done')
+})
+
+test('dismissed waiting and waiting_external sessions still revive on newer activity', () => {
+  const base = 56_000_000
+  for (const [index, status] of (['waiting', 'waiting_external'] as const).entries()) {
+    const b = base + index * 50_000
+    const obs = (activityAt: number) => makeObservation({
+      bots: [observedBot()],
+      sessions: [observedSession(`sess-${status}`, {
+        createdAt: b - 50_000, status, waitNote: '等待原因', activityAt,
+      })],
+      workers: [],
+    })
+    let state = reconcile(createEmptyState(0), obs(b - 10_000), b).state
+    state = dismissNode(state, `session:sess-${status}`, b + 1_000).state
+    assert.equal(state.dismissed[`session:sess-${status}`].status, status)
+    assert.deepEqual(buildSnapshot(state, b + 1_000).roots, [])
+
+    // Same/older activity (including a hidden done observation) stays hidden.
+    state = reconcile(state, makeObservation({
+      bots: [observedBot()], sessions: [], workers: [],
+      hiddenSessions: [observedHiddenSession(`sess-${status}`, { activityAt: b - 10_000 })],
+    }), b + 2_000).state
+    assert.ok(state.dismissed[`session:sess-${status}`])
+    assert.deepEqual(buildSnapshot(state, b + 2_000).roots, [])
+
+    // Newer activity revives the hidden session.
+    state = reconcile(state, makeObservation({
+      bots: [observedBot()], sessions: [], workers: [],
+      hiddenSessions: [observedHiddenSession(`sess-${status}`, { activityAt: b + 5_000 })],
+    }), b + 3_000).state
+    assert.equal(state.dismissed[`session:sess-${status}`], undefined)
+    const snapshot = buildSnapshot(state, b + 3_000)
+    assert.equal(snapshot.roots.length, 1)
+    assert.ok(findNode(snapshot, `session:sess-${status}`))
+  }
+})
+
+test('dismissed-while-working done observation stays hidden and rebases baseline, then later newer done activity revives', () => {
+  const base = 57_000_000
+  let state = reconcile(createEmptyState(0), makeObservation({
+    bots: [observedBot()],
+    sessions: [observedSession('sess-work', {
+      createdAt: base - 50_000, status: 'working', activityAt: base - 10_000,
+    })],
+    workers: [],
+  }), base).state
+  state = dismissNode(state, 'session:sess-work', base + 1_000).state
+  assert.deepEqual(state.dismissed['session:sess-work'], {
+    at: base + 1_000, status: 'working', activityAt: base - 10_000,
+  })
+  assert.deepEqual(buildSnapshot(state, base + 1_000).roots, [])
+
+  // Finish observed only as a done hidden observation: no revive, baseline rebased to done/finish activity.
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()], sessions: [], workers: [],
+    hiddenSessions: [observedHiddenSession('sess-work', { activityAt: base + 2_000 })],
+  }), base + 3_000).state
+  assert.ok(state.dismissed['session:sess-work'])
+  assert.equal(state.nodes['session:sess-work'].status, 'done')
+  assert.equal(state.nodes['session:sess-work'].active, false)
+  assert.equal(state.nodes['session:sess-work'].activityAt, base + 2_000)
+  assert.deepEqual(state.dismissed['session:sess-work'], {
+    at: base + 1_000, status: 'done', activityAt: base + 2_000,
+  })
+  assert.deepEqual(buildSnapshot(state, base + 3_000).roots, [])
+
+  // Repeated identical done observation stays hidden.
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()], sessions: [], workers: [],
+    hiddenSessions: [observedHiddenSession('sess-work', { activityAt: base + 2_000 })],
+  }), base + 4_000).state
+  assert.ok(state.dismissed['session:sess-work'])
+  assert.deepEqual(buildSnapshot(state, base + 4_000).roots, [])
+
+  // A later newer done observation is a new turn and revives as done.
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()], sessions: [], workers: [],
+    hiddenSessions: [observedHiddenSession('sess-work', { activityAt: base + 7_000 })],
+  }), base + 5_000).state
+  assert.equal(state.dismissed['session:sess-work'], undefined)
+  assert.equal(state.nodes['session:sess-work'].status, 'done')
+  assert.equal(state.nodes['session:sess-work'].activityAt, base + 7_000)
+  const snapshot = buildSnapshot(state, base + 5_000)
+  assert.equal(snapshot.roots.length, 1)
+  assert.ok(findNode(snapshot, 'session:sess-work'))
+})
+
+test('hidden done observations never create nodes or alter non-dismissed tracked sessions', () => {
+  const base = 58_000_000
+  // Never-tracked done session is ignored and does not seed a ghost node.
+  let state = reconcile(createEmptyState(0), makeObservation({
+    bots: [observedBot()], sessions: [], workers: [],
+    hiddenSessions: [observedHiddenSession('ghost-sess', { activityAt: base + 5_000 })],
+  }), base).state
+  assert.equal(state.nodes['session:ghost-sess'], undefined)
+  assert.deepEqual(buildSnapshot(state, base).roots, [])
+
+  // Non-dismissed tracked done session is not updated by a stray hidden observation.
+  state = reconcile(createEmptyState(0), makeObservation({
+    bots: [observedBot()],
+    sessions: [observedSession('sess-done', {
+      createdAt: base - 50_000, activityAt: base - 10_000, agent: 'pi', model: 'old',
+    })],
+    workers: [],
+  }), base).state
+  state = reconcile(state, makeObservation({ bots: [observedBot()], sessions: [], workers: [] }), base + 1_000).state
+  assert.equal(state.nodes['session:sess-done'].status, 'done')
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()], sessions: [], workers: [],
+    hiddenSessions: [observedHiddenSession('sess-done', {
+      activityAt: base + 9_000, agent: 'claude', model: 'new',
+    })],
+  }), base + 2_000).state
+  assert.equal(state.nodes['session:sess-done'].activityAt, base - 10_000)
+  assert.equal(state.nodes['session:sess-done'].agentLabel, 'pi · old')
+  assert.equal(state.nodes['session:sess-done'].status, 'done')
+
+  // Active observation wins over a conflicting hidden observation for the same id.
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()],
+    sessions: [observedSession('sess-active', {
+      createdAt: base - 40_000, status: 'working', activityAt: base + 1_000,
+    })],
+    workers: [],
+  }), base + 3_000).state
+  const keysBefore = Object.keys(state.nodes).sort()
+  state = reconcile(state, makeObservation({
+    bots: [observedBot()],
+    sessions: [observedSession('sess-active', {
+      createdAt: base - 40_000, status: 'working', activityAt: base + 2_000,
+    })],
+    workers: [],
+    hiddenSessions: [observedHiddenSession('sess-active', { activityAt: base + 8_000 })],
+  }), base + 4_000).state
+  assert.deepEqual(Object.keys(state.nodes).sort(), keysBefore)
+  assert.equal(state.nodes['session:sess-active'].status, 'working')
+  assert.equal(state.nodes['session:sess-active'].active, true)
+  assert.equal(state.nodes['session:sess-active'].activityAt, base + 2_000)
+  assert.equal(findNode(buildSnapshot(state, base + 4_000), 'session:sess-active').status, 'working')
 })

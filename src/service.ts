@@ -4,6 +4,7 @@ import {
   buildSnapshot,
   createEmptyState,
   dismissNode,
+  isEffectivelyDismissed,
   loadState,
   reconcile,
   STORAGE_KEY,
@@ -153,7 +154,11 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
       const trackedSessionIds = [...new Set(Object.values(state.nodes)
         .filter((node) => node.kind === 'session' && node.orcaSessionId)
         .map((node) => node.orcaSessionId as string))].slice(0, 500)
-      const observation = await collector.collect(workerHints(state), trackedSessionIds)
+      const hiddenSessionIds = [...new Set(Object.values(state.nodes)
+        .filter((node) => node.kind === 'session' && node.orcaSessionId
+          && isEffectivelyDismissed(state, node.id))
+        .map((node) => node.orcaSessionId as string))].slice(0, 500)
+      const observation = await collector.collect(workerHints(state), trackedSessionIds, hiddenSessionIds)
       const at = now()
       const result = reconcile(state, observation, at)
       state = result.state

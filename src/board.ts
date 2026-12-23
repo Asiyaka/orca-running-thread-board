@@ -808,6 +808,38 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
     }
   }
 
+  // 5a. Hidden/dismissed done-session metadata: update metadata/activityAt on the
+  // existing hidden session node without creating nodes or downgrading active work.
+  // This lets the activity-based revival check below see new post-dismissal turns
+  // that were only ever observed as done (no poll caught working).
+  for (const hidden of observation.hiddenSessions ?? []) {
+    const sessionId = hidden.orcaSessionId
+    if (!sessionId) continue
+    const id = `session:${sessionId}`
+    const node = next.nodes[id]
+    if (!node || node.kind !== 'session') continue
+    if (!isEffectivelyDismissed(state, id)) continue
+    if (observedSessions.has(id)) continue
+    node.name = hidden.name
+    node.where = hidden.where
+    if (hidden.botId) node.botId = hidden.botId
+    if (hidden.botName) node.botName = hidden.botName
+    if (hidden.chatId) node.chatId = hidden.chatId
+    if (hidden.chatHome) node.chatHome = true
+    if (hidden.worktreeId) node.worktreeId = hidden.worktreeId
+    node.orcaSessionId = hidden.orcaSessionId
+    node.agentLabel = sessionAgentLabel(hidden, node.agentLabel)
+    if (typeof hidden.activityAt === 'number' && Number.isFinite(hidden.activityAt) && hidden.activityAt > 0) {
+      node.activityAt = node.activityAt != null ? Math.max(node.activityAt, hidden.activityAt) : hidden.activityAt
+    }
+    if (!sessionHasActiveWorker.has(id)) {
+      node.active = false
+      node.status = 'done'
+      node.waitNote = null
+      node.waitItem = null
+    }
+  }
+
   // 5b. Hidden nodes keep updating above; only a genuine new run/activity clears
   // dismissal on the node and its ancestor path.
   const reviveIds: string[] = []
@@ -909,7 +941,7 @@ export function reconcile(state: BoardState, observation: Observation, now: numb
   return { state: next, changed }
 }
 
-function isEffectivelyDismissed(state: BoardState, id: string): boolean {
+export function isEffectivelyDismissed(state: BoardState, id: string): boolean {
   let current: StoredNode | undefined = state.nodes[id]
   const seen = new Set<string>()
   while (current && !seen.has(current.id)) {

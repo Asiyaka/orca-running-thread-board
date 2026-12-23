@@ -89,6 +89,26 @@ export type ObservedSession = {
   isDirect: boolean
 }
 
+// Lightweight activity/metadata update for an already-tracked hidden/dismissed
+// session that is currently done (or absent from agent list). Never creates nodes.
+export type ObservedHiddenSession = {
+  orcaSessionId: string
+  /** Current activity time = max(agent.updatedAt, chat.lastActivityAt) when available. */
+  activityAt: number | null
+  name: string
+  title: string
+  where: string
+  agent: string | null
+  model: string | null
+  workspace: string | null
+  worktreeId: string | null
+  botId: string | null
+  botName: string | null
+  chatId: string | null
+  chatTitle: string | null
+  chatHome: boolean
+}
+
 export type ObservedWorker = {
   dispatchId: string
   taskId: string | null
@@ -113,6 +133,8 @@ export type Observation = {
   sessions: ObservedSession[]
   /** Metadata for every session id referenced (active sessions plus creator sessions). */
   sessionMeta: Record<string, ObservedSession>
+  /** Done/absent activity metadata for already-tracked hidden sessions only (never active). */
+  hiddenSessions?: ObservedHiddenSession[]
   /** Real session creation times (epoch ms) keyed by session id, including tracked/backfill ids. */
   sessionCreatedAt?: Record<string, number>
   workers: ObservedWorker[]
@@ -136,6 +158,8 @@ export type ObservationInput = {
   needsYou?: NeedsYouItem[]
   /** All open bot items (needs_you + waiting + in_progress); waiting/in_progress mark done sessions 等待中. */
   botItems?: NeedsYouItem[]
+  /** Already-tracked hidden/dismissed session ids; emit done/absent activity metadata for them only. */
+  hiddenSessionIds?: string[]
   extraWarnings?: string[]
 }
 
@@ -646,6 +670,30 @@ export function buildObservation(input: ObservationInput): Observation {
     }
   }
 
+  const hiddenSessionIds = new Set<string>()
+  for (const id of input.hiddenSessionIds ?? []) {
+    const value = str(id)
+    if (value) hiddenSessionIds.add(value)
+  }
+  const hiddenSessions: ObservedHiddenSession[] = []
+  const emittedHidden = new Set<string>()
+  const hiddenMetaOf = (meta: ObservedSession): ObservedHiddenSession => ({
+    orcaSessionId: meta.orcaSessionId,
+    activityAt: meta.activityAt,
+    name: meta.name,
+    title: meta.title,
+    where: meta.where,
+    agent: meta.agent,
+    model: meta.model,
+    workspace: meta.workspace,
+    worktreeId: meta.worktreeId,
+    botId: meta.botId,
+    botName: meta.botName,
+    chatId: meta.chatId,
+    chatTitle: meta.chatTitle,
+    chatHome: meta.chatHome,
+  })
+
   const sessions: ObservedSession[] = []
   const plainIds = new Set<string>()
   const addedSessionIds = new Set<string>()
@@ -658,8 +706,17 @@ export function buildObservation(input: ObservationInput): Observation {
     if (allAssignees.has(sessionId) && !hasOpenItem) continue
     const state = lower(agent?.state)
     const agentActive = state === 'working' || state === 'blocked' || state === 'waiting'
-    if (!agentActive && !hasOpenItem) continue
     const hostId = str(agent?.hostId)
+    if (!agentActive && !hasOpenItem) {
+      // Done/non-active tracked hidden sessions still carry activity metadata so a
+      // post-dismissal new turn can revive them even when no poll catches working.
+      if (hiddenSessionIds.has(sessionId) && !emittedHidden.has(sessionId)
+        && !(hostId && hostId !== 'local')) {
+        hiddenSessions.push(hiddenMetaOf(describeSession(sessionId, agent)))
+        emittedHidden.add(sessionId)
+      }
+      continue
+    }
     if (hostId && hostId !== 'local') continue
     const meta = describeSession(sessionId, agent)
     sessions.push(meta)
@@ -687,6 +744,15 @@ export function buildObservation(input: ObservationInput): Observation {
     sessions.push(meta)
     addedSessionIds.add(chatId)
     if (!allAssignees.has(chatId)) plainIds.add(chatId)
+  }
+
+  // Hidden id missing from `agent list`: fall back to its loaded chat (if any) for
+  // lastActivityAt so a closed-session new message can still revive it.
+  for (const sessionId of hiddenSessionIds) {
+    if (emittedHidden.has(sessionId) || addedSessionIds.has(sessionId)) continue
+    if (agents.has(sessionId) || !chatLookup.has(sessionId)) continue
+    hiddenSessions.push(hiddenMetaOf(describeSession(sessionId, undefined)))
+    emittedHidden.add(sessionId)
   }
 
   const workers: ObservedWorker[] = []
@@ -770,7 +836,7 @@ export function buildObservation(input: ObservationInput): Observation {
     if (at !== null) sessionCreatedAt[id] = at
   }
 
-  return { bots, sessions, sessionMeta, sessionCreatedAt, workers, warnings }
+  return { bots, sessions, sessionMeta, hiddenSessions, sessionCreatedAt, workers, warnings }
 }
 
 // ---------------------------------------------------------------------------
@@ -801,7 +867,7 @@ function errorMessage(error: unknown): string {
 export type CollectorResult = { observation: Observation }
 
 export type Collector = {
-  collect(hints?: Record<string, WorkerHint>, trackedSessionIds?: string[]): Promise<Observation>
+  collect(hints?: Record<string, WorkerHint>, trackedSessionIds?: string[], hiddenSessionIds?: string[]): Promise<Observation>
 }
 
 export type LiveCollectorOptions = {
@@ -1017,7 +1083,11 @@ export function createLiveCollector(options: LiveCollectorOptions): Collector {
   }
 
   return {
-    async collect(hints: Record<string, WorkerHint> = {}, trackedSessionIds: string[] = []): Promise<Observation> {
+    async collect(
+      hints: Record<string, WorkerHint> = {},
+      trackedSessionIds: string[] = [],
+      hiddenSessionIds: string[] = [],
+    ): Promise<Observation> {
       const at = now()
       const warnings: string[] = []
 
@@ -1253,6 +1323,13 @@ export function createLiveCollector(options: LiveCollectorOptions): Collector {
       // Bot chats: only for bots with active work, needs_you items or a referenced creator session.
       const candidateBots = new Set<string>()
       for (const botName of botsWithItems) candidateBots.add(botName)
+      for (const id of hiddenSessionIds) {
+        if (typeof id !== 'string' || !id) continue
+        const agent = agentsById.get(id)
+        const worktree = worktreesById.get(str(agent?.worktreeId) ?? '')
+        const bot = str(worktree?.bot)
+        if (bot && botsByName.has(bot)) candidateBots.add(bot)
+      }
       for (const agent of agents) {
         const state = lower(agent?.state)
         if (state !== 'working' && state !== 'blocked' && state !== 'waiting') continue
@@ -1360,6 +1437,12 @@ export function createLiveCollector(options: LiveCollectorOptions): Collector {
         modelSessionIds.add(id)
       }
       for (const item of [...needsYou, ...waitingItems, ...inProgressItems]) modelSessionIds.add(item.chatId)
+      // Hidden tracked sessions need provider/model metadata for done observations.
+      for (const id of hiddenSessionIds) {
+        if (typeof id === 'string' && id.length > 0 && id.length <= 256 && modelSessionIds.size < 500) {
+          modelSessionIds.add(id)
+        }
+      }
       // Existing tracked sessions (including already-finished ones from persisted
       // state) are bounded and cached by the reader so their real createdAt can be
       // backfilled for ordering without querying the DB on every poll.
@@ -1393,6 +1476,7 @@ export function createLiveCollector(options: LiveCollectorOptions): Collector {
         hints,
         sessionModels,
         botItems: [...needsYou, ...waitingItems, ...inProgressItems],
+        hiddenSessionIds,
         extraWarnings: warnings,
       })
       // Dedupe warnings while preserving order.

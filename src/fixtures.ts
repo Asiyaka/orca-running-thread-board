@@ -1,5 +1,5 @@
 // Small fixtures shared by tests. No live Orca dependency.
-import type { Observation, ObservedBot, ObservedSession, ObservedWorker, RawAgent, RawBot, RawChat, RawDispatch, RawWorker, RawWorktree } from './collector.ts'
+import type { Observation, ObservedBot, ObservedHiddenSession, ObservedSession, ObservedWorker, RawAgent, RawBot, RawChat, RawDispatch, RawWorker, RawWorktree } from './collector.ts'
 
 export const BOT_DEV: RawBot = { id: 'bot-dev', name: '开发工程师', agent: 'pi', paused: false }
 export const BOT_QA: RawBot = { id: 'bot-qa', name: '测试工程师', agent: 'claude', paused: false }
@@ -98,6 +98,29 @@ export function observedSession(orcaSessionId: string, overrides: Partial<Observ
   }
 }
 
+export function observedHiddenSession(
+  orcaSessionId: string,
+  overrides: Partial<ObservedHiddenSession> = {},
+): ObservedHiddenSession {
+  return {
+    orcaSessionId,
+    activityAt: null,
+    name: `任务 ${orcaSessionId}`,
+    title: `任务 ${orcaSessionId}`,
+    where: 'Bot 会话',
+    agent: 'pi',
+    model: null,
+    workspace: '开发工程师',
+    worktreeId: 'wt-dev-1',
+    botId: 'bot-dev',
+    botName: '开发工程师',
+    chatId: orcaSessionId,
+    chatTitle: null,
+    chatHome: false,
+    ...overrides,
+  }
+}
+
 export function observedWorker(dispatchId: string, overrides: Partial<ObservedWorker> = {}): ObservedWorker {
   return {
     dispatchId,
@@ -133,6 +156,7 @@ export function makeObservation(input: {
   sessions?: ObservedSession[]
   workers?: ObservedWorker[]
   sessionMeta?: Record<string, ObservedSession>
+  hiddenSessions?: ObservedHiddenSession[]
   sessionCreatedAt?: Record<string, number>
   bots?: ObservedBot[]
   warnings?: string[]
@@ -150,6 +174,7 @@ export function makeObservation(input: {
     bots: input.bots ?? [observedBot(), observedBot({ id: 'bot-qa', name: '测试工程师', agent: 'claude', homeChatId: 'chat-home-qa' })],
     sessions,
     sessionMeta,
+    hiddenSessions: input.hiddenSessions ?? [],
     sessionCreatedAt,
     workers: input.workers ?? [],
     warnings: input.warnings ?? [],
