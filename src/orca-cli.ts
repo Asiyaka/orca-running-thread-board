@@ -3,7 +3,7 @@
 import { spawn } from 'node:child_process'
 import { accessSync, constants, realpathSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { posix, win32 } from 'node:path'
 
 const TAIL = ['--environment', 'local', '--json'] as const
 const MAX_OUTPUT = 16 * 1024 * 1024
@@ -41,33 +41,83 @@ function executable(path: string): string | null {
   }
 }
 
-// Resolve the local Orca CLI. RTB_ORCA_BIN is an explicit escape hatch (tests / unusual installs).
-export function findOrcaCli(env: NodeJS.ProcessEnv = process.env): string | null {
-  const override = env.RTB_ORCA_BIN
-  if (override && isAbsolute(override)) {
-    const found = executable(override)
-    if (found) return found
+function pathModuleFor(platform: NodeJS.Platform) {
+  return platform === 'win32' ? win32 : posix
+}
+
+function pathEntries(env: NodeJS.ProcessEnv, platform: NodeJS.Platform, pathModule = pathModuleFor(platform)): string[] {
+  let raw = env.PATH
+  if (raw === undefined && platform === 'win32') {
+    // Windows environment names are case-insensitive; plain env objects may only carry "Path".
+    for (const [key, value] of Object.entries(env)) {
+      if (key.toUpperCase() === 'PATH' && typeof value === 'string') {
+        raw = value
+        break
+      }
+    }
   }
-  const dirs = (env.PATH ?? '').split(delimiter).filter((dir) => isAbsolute(dir))
-  const candidates = [
-    ...dirs.map((dir) => join(dir, 'orca-ide')),
-    ...dirs.map((dir) => join(dir, 'orca')).filter((path) => path !== '/usr/bin/orca'),
-    '/Applications/Orca.app/Contents/Resources/bin/orca',
-    '/Applications/Orca.app/Contents/Resources/bin/orca-ide',
-    '/opt/Orca/resources/bin/orca-ide',
-    '/opt/Orca/resources/bin/orca',
-    join(env.HOME || homedir(), '.local/bin/orca'),
-    join(env.HOME || homedir(), '.local/bin/orca-ide'),
-  ]
-  for (const candidate of candidates) {
-    const found = executable(candidate)
+  return (raw ?? '')
+    .split(pathModule.delimiter)
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, '$1').trim())
+    .filter((dir) => dir.length > 0 && pathModule.isAbsolute(dir))
+}
+
+// On Windows the installed CLI is orca.exe (there is no extensionless orca file); Node's
+// access/spawn does not append PATHEXT, so probe the real executable names explicitly.
+export function orcaCliCandidates(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string[] {
+  const pathModule = pathModuleFor(platform)
+  const dirs = pathEntries(env, platform, pathModule)
+  const candidates: string[] = []
+  // RTB_ORCA_BIN is an explicit escape hatch (tests / unusual installs).
+  const override = env.RTB_ORCA_BIN
+  if (override && pathModule.isAbsolute(override)) {
+    candidates.push(override)
+    if (platform === 'win32' && !/\.(exe|cmd|bat|com)$/i.test(override)) candidates.push(`${override}.exe`)
+  }
+  if (platform === 'win32') {
+    candidates.push(...dirs.map((dir) => pathModule.join(dir, 'orca-ide.exe')))
+    candidates.push(...dirs.map((dir) => pathModule.join(dir, 'orca.exe')))
+    const localAppData = env.LOCALAPPDATA
+      || (env.USERPROFILE ? pathModule.join(env.USERPROFILE, 'AppData', 'Local') : '')
+    if (localAppData && pathModule.isAbsolute(localAppData)) {
+      candidates.push(
+        pathModule.join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca-ide.exe'),
+        pathModule.join(localAppData, 'Programs', 'orca', 'resources', 'bin', 'orca.exe'),
+      )
+    }
+  } else {
+    candidates.push(...dirs.map((dir) => pathModule.join(dir, 'orca-ide')))
+    candidates.push(...dirs.map((dir) => pathModule.join(dir, 'orca')).filter((path) => path !== '/usr/bin/orca'))
+    candidates.push(
+      '/Applications/Orca.app/Contents/Resources/bin/orca',
+      '/Applications/Orca.app/Contents/Resources/bin/orca-ide',
+      '/opt/Orca/resources/bin/orca-ide',
+      '/opt/Orca/resources/bin/orca',
+      pathModule.join(env.HOME || homedir(), '.local/bin/orca'),
+      pathModule.join(env.HOME || homedir(), '.local/bin/orca-ide'),
+    )
+  }
+  return [...new Set(candidates)]
+}
+
+// Resolve the local Orca CLI.
+export function findOrcaCli(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  probe: (path: string) => string | null = executable,
+): string | null {
+  for (const candidate of orcaCliCandidates(env, platform)) {
+    const found = probe(candidate)
     if (found) return found
   }
   return null
 }
 
-export function resolveOrcaCli(env: NodeJS.ProcessEnv = process.env): string {
-  const found = findOrcaCli(env)
+export function resolveOrcaCli(env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string {
+  const found = findOrcaCli(env, platform)
   if (!found) throw new OrcaCliError('cli_not_found', '找不到本机 Orca CLI（orca / orca-ide）')
   return found
 }
