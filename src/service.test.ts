@@ -534,6 +534,35 @@ test('upgrading keeps closed tasks closed, leaves the old state untouched and ca
   assert.equal(JSON.stringify(storage.data[LEGACY_STATE_KEY]), before)
 })
 
+test('an upgrade starts history where the old board did, for 7 days; a new install has no start', async () => {
+  const day = 24 * 60 * 60 * 1000
+  const since = Date.parse('2026-12-20T08:00:00Z')
+  const now = since + day
+  const old = legacyState({ 'session:seen': { kind: 'session', status: 'done', firstSeenAt: since } }, {}, now - 1_000)
+  const obs = (activityAt: number) => makeObservation({
+    sessions: [observedSession('early', { status: 'done', createdAt: since - day, activityAt })],
+  })
+  const early = obs(since - 1)
+  const storage = fakeStorage({ [LEGACY_STATE_KEY]: old })
+  const sinceIn = () => parseDismissals(storage.data[DISMISSALS_KEY])?.since
+  for (const at of [now, now + 1_000]) {
+    assert.deepEqual((await serviceOn(storage, early, at).get()).snapshot.roots, [])
+    assert.equal(sinceIn(), since)
+  }
+  assert.equal((await serviceOn(storage, obs(now), now + 2_000).get()).snapshot.roots.length, 1)
+
+  // The start is dropped once it is 7 days old, and the untouched old state does not restore it.
+  for (const at of [since + 7 * day + 1, since + 8 * day]) {
+    await serviceOn(storage, early, at).get()
+    assert.equal(sinceIn(), null)
+  }
+
+  const invalid = legacyState({ 'session:seen': { kind: 'session', firstSeenAt: 'x' } }, {}, now - 1_000)
+  for (const fresh of [fakeStorage(), fakeStorage({ [LEGACY_STATE_KEY]: invalid })]) {
+    assert.equal((await serviceOn(fresh, early, now).get()).snapshot.roots.length, 1)
+  }
+})
+
 test('the board starts with a damaged or missing legacy state', async () => {
   for (const broken of ['bad', 7, [], { version: 1 }, { version: 1, nodes: 3, dismissed: { 'session:x': 'y', junk: 1 } }]) {
     const storage = fakeStorage({ [LEGACY_STATE_KEY]: broken })

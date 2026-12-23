@@ -1,7 +1,7 @@
 // Normalizes the read-only local Orca CLI data into sessions and Workers, finished ones included.
 // The pure buildObservation() is what tests exercise; createLiveCollector() only adds
 // caching, bounded concurrency and defensive reads around it.
-import { isWithinRetention } from './dismissals.ts'
+import { historyCutoff, isWithinRetention } from './dismissals.ts'
 import type { OrcaCli } from './orca-cli.ts'
 import {
   asArray, errorMessage, finiteTimestamp, lower, mapLimit, parseDispatchTime, sessionOfIncarnation, str,
@@ -719,7 +719,8 @@ export function buildObservation(input: ObservationInput): Observation {
 type Slot<T> = { value?: T; at: number; error?: string | null }
 
 export type Collector = {
-  collect(): Promise<Observation>
+  /** `since` spares reading the history of Workers the board will not show; it hides nothing. */
+  collect(since?: number | null): Promise<Observation>
 }
 
 export type LiveCollectorOptions = {
@@ -931,8 +932,9 @@ export function createLiveCollector(options: LiveCollectorOptions): Collector {
   }
 
   return {
-    async collect(): Promise<Observation> {
+    async collect(since: number | null = null): Promise<Observation> {
       const at = now()
+      const cutoff = historyCutoff(at, since)
       const warnings: string[] = []
 
       const [botsResult, worktreesResult, agentsResult] = await Promise.all([
@@ -952,7 +954,7 @@ export function createLiveCollector(options: LiveCollectorOptions): Collector {
           at,
         ),
         at - workersAt >= ttl(TTL.workers)
-          ? workerReader.refreshRows(at, warnings).then(() => { workersAt = at })
+          ? workerReader.refreshRows(at, cutoff, warnings).then(() => { workersAt = at })
           : undefined,
       ])
       slots.bots = botsResult.slot
@@ -973,7 +975,7 @@ export function createLiveCollector(options: LiveCollectorOptions): Collector {
         const id = str(agent?.orcaSessionId)
         if (!id) continue
         agentsById.set(id, agent)
-        if (isWithinRetention(parseDispatchTime(agent?.updatedAt), at)) recentSessions.add(id)
+        if ((parseDispatchTime(agent?.updatedAt) ?? 0) >= cutoff) recentSessions.add(id)
       }
       const worktreesById = new Map<string, RawWorktree>()
       for (const worktree of worktrees) {
@@ -981,7 +983,7 @@ export function createLiveCollector(options: LiveCollectorOptions): Collector {
         if (id) worktreesById.set(id, worktree)
       }
 
-      const history: WorkerHistory = await workerReader.resolve(at, recentSessions, warnings)
+      const history: WorkerHistory = await workerReader.resolve(at, cutoff, recentSessions, warnings)
       const workers = history.rows
       const activeRawWorkers = workers.filter((worker) => workerIsActive(worker))
       const dispatches: Record<string, RawDispatch> = {}
@@ -999,7 +1001,7 @@ export function createLiveCollector(options: LiveCollectorOptions): Collector {
       const recentWorkers = workers.filter((worker) => {
         const dispatch = dispatchOf(worker)
         return workerIsActive(worker)
-          || isWithinRetention(dispatch?.completed_at ?? dispatch?.dispatched_at, at)
+          || (dispatch?.completed_at ?? dispatch?.dispatched_at ?? 0) >= cutoff
       })
 
       // Task titles, one read per run. Runs without live Workers are only read again when a

@@ -4,7 +4,6 @@
 // `dispatch-show` per Worker. A finished Worker's lineage never changes: it is cached for good, and
 // the finished part can be saved outside the closing records so a restart does not re-read it.
 import type { OrcaCli } from './orca-cli.ts'
-import { RETENTION_MS } from './dismissals.ts'
 import {
   asArray, errorMessage, mapLimit, parseDispatchTime, sessionOfIncarnation, str, workerIsActive,
   type JsonObject,
@@ -36,22 +35,24 @@ export type WorkerHistory = {
   /** Every known row, newest first. */
   rows: RawWorker[]
   lineage: Map<string, WorkerLineage>
-  /** False while some Worker inside the retention window is missing or has unknown lineage. */
+  /** False while some Worker newer than the cutoff is missing or has unknown lineage. */
   complete: boolean
 }
 
 export type WorkerHistoryReader = {
-  /** Reads the newest page; pages through the rest only on first use and every few minutes. */
-  refreshRows(at: number, warnings: string[]): Promise<void>
-  /** Resolves lineage for live Workers and those inside the retention window. */
-  resolve(at: number, activeSessionIds: Set<string>, warnings: string[]): Promise<WorkerHistory>
+  /** Reads the newest page; pages back past `cutoff` only on first use and every few minutes. */
+  refreshRows(at: number, cutoff: number, warnings: string[]): Promise<void>
+  /** Resolves lineage for live Workers and those that may have been active since `cutoff`. */
+  resolve(at: number, cutoff: number, activeSessionIds: Set<string>, warnings: string[]): Promise<WorkerHistory>
 }
 
 const FULL_TTL = 10 * 60_000
 const FULL_RETRY = 30_000
 const LINEAGE_RETRY = 30_000
-/** Page a little past the window: long Workers dispatched before it may have finished inside it. */
+/** Page further back than the cutoff, to recognise the sessions older Workers ran in. */
 const PAGE_MARGIN_MS = 3 * 24 * 60 * 60 * 1000
+/** Workers dispatched this long before the cutoff may still have finished after it. */
+const LINEAGE_MARGIN_MS = 24 * 60 * 60 * 1000
 const MAX_PAGES = 100
 const LINEAGE_CONCURRENCY = 6
 /** Per-refresh limit, well inside the panel's 15s request timeout; the rest continues next time. */
@@ -269,7 +270,7 @@ export function createWorkerHistoryReader(options: WorkerHistoryOptions): Worker
     }
   }
 
-  async function refreshRows(at: number, warnings: string[]): Promise<void> {
+  async function refreshRows(at: number, cutoff: number, warnings: string[]): Promise<void> {
     await loadCache()
     const [first, active] = await Promise.all([
       readPage().catch((error) => {
@@ -288,7 +289,7 @@ export function createWorkerHistoryReader(options: WorkerHistoryOptions): Worker
     let next = first.next
     let reachedEnd = !next
     try {
-      const boundary = at - RETENTION_MS - PAGE_MARGIN_MS
+      const boundary = cutoff - PAGE_MARGIN_MS
       for (let page = 1; next && page < MAX_PAGES; page += 1) {
         if (full) {
           const oldest = await createdAtOf(fresh.at(-1))
@@ -302,7 +303,7 @@ export function createWorkerHistoryReader(options: WorkerHistoryOptions): Worker
       if (full) {
         fullAt = at
         pagedAll = reachedEnd
-        if (!reachedEnd) warnings.push('Worker 历史过长，未能读到 7 天边界')
+        if (!reachedEnd) warnings.push('Worker 历史过长，未能读完需要展示的部分')
       }
     } catch (error) {
       if (full) fullRetryAt = at + ttl(FULL_RETRY)
@@ -336,9 +337,13 @@ export function createWorkerHistoryReader(options: WorkerHistoryOptions): Worker
     commit([...fresh, ...carried, ...active])
   }
 
-  async function resolve(at: number, activeSessionIds: Set<string>, warnings: string[]): Promise<WorkerHistory> {
-    const cutoff = at - RETENTION_MS
-    // Rows are ordered by creation, so everything before the first known out-of-window Worker may
+  async function resolve(
+    at: number,
+    cutoff: number,
+    activeSessionIds: Set<string>,
+    warnings: string[],
+  ): Promise<WorkerHistory> {
+    // Rows are ordered by creation, so everything before the first Worker known to be too old may
     // be recent. Past it only live or just ended ones matter, and those whose own session was
     // active recently.
     let past = false
@@ -347,7 +352,7 @@ export function createWorkerHistoryReader(options: WorkerHistoryOptions): Worker
       const id = idOf(row) ?? ''
       const item = lineage.get(id)
       const active = workerIsActive(row)
-      if (!past && !active && item?.createdAt != null && item.createdAt < cutoff) past = true
+      if (!past && !active && item?.createdAt != null && item.createdAt < cutoff - LINEAGE_MARGIN_MS) past = true
       if (item && (item.final || active)) continue
       const assignee = sessionOfIncarnation(row?.resource?.endpointIncarnation)
       if (!past || active || item || (assignee && activeSessionIds.has(assignee))) due.push(row)

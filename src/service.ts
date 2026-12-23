@@ -10,6 +10,7 @@ import {
 } from './board.ts'
 import {
   DISMISSALS_KEY,
+  isWithinRetention,
   LEGACY_STATE_KEY,
   mergeLegacyDismissals,
   parseDismissals,
@@ -118,7 +119,7 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
   // Tasks come from Orca on every refresh; only `closed` is ours to keep.
   const memory = createBoardMemory()
   let board: Board = { nodes: {}, complete: false }
-  let closed: DismissalStore = { entries: {}, legacyMergedAt: null }
+  let closed: DismissalStore = { entries: {}, legacyMergedAt: null, since: null }
   let loaded = false
   let loadPromise: Promise<void> | null = null
   let loadError: string | null = null
@@ -143,7 +144,7 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
           options.orca.storage.get(DISMISSALS_KEY),
           options.orca.storage.get(LEGACY_STATE_KEY),
         ])
-        const stored = parseDismissals(raw) ?? { entries: {}, legacyMergedAt: null }
+        const stored = parseDismissals(raw) ?? { entries: {}, legacyMergedAt: null, since: null }
         if (raw != null && !parseDismissals(raw)) log('关闭记录无法识别，已忽略并从旧版状态重新迁移')
         const merged = mergeLegacyDismissals(stored, legacy)
         const early = closed.entries
@@ -193,12 +194,17 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
   async function runRefresh(): Promise<BoardGetResponse> {
     try {
       await ensureLoaded()
-      const observation = await collector.collect()
+      const observation = await collector.collect(closed.since)
       const at = now()
-      board = buildBoard(observation, at, memory)
+      board = buildBoard(observation, at, memory, closed.since)
       const review = reviewDismissals(board, closed.entries, at)
       if (review.changed) {
         closed = { ...closed, entries: review.dismissals }
+        needsSave = true
+      }
+      // Retention has caught up with it: from here on the 7 days alone decide.
+      if (closed.since !== null && !isWithinRetention(closed.since, at)) {
+        closed = { ...closed, since: null }
         needsSave = true
       }
       if (needsSave) await saveClosed()

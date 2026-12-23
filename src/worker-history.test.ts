@@ -58,10 +58,11 @@ function fakeHistory(count: number, options: { live?: number[]; pageSize?: numbe
 
 function reader(cli: any, cache?: WorkerCacheStore, clock = { now: NOW }) {
   const history = createWorkerHistoryReader({ cli, now: () => clock.now, ttl: (value) => value, log: () => {}, cache })
-  const read = async (active = new Set<string>()) => {
+  const read = async (active = new Set<string>(), since = 0) => {
+    const cutoff = Math.max(clock.now - 7 * 24 * HOUR, since)
     const warnings: string[] = []
-    await history.refreshRows(clock.now, warnings)
-    return { ...await history.resolve(clock.now, active, warnings), warnings }
+    await history.refreshRows(clock.now, cutoff, warnings)
+    return { ...await history.resolve(clock.now, cutoff, active, warnings), warnings }
   }
   return { clock, read }
 }
@@ -72,10 +73,10 @@ test('first use pages just past the 7-day window, later refreshes read only the 
   const first = await read()
   assert.equal(first.complete, true)
   assert.deepEqual(first.warnings, [])
-  // 7 days are 168 hourly Workers; 3 more days of pages are read, and none of the other 26.
+  // 7 days are 168 hourly Workers. Lineage covers one more day, pages three; the rest is not read.
   assert.equal(first.rows.length, 250)
   const inWindow = first.rows.filter((row) => first.lineage.has(row.dispatchId))
-  assert.ok(inWindow.length >= 169 && inWindow.length < 200, String(inWindow.length))
+  assert.ok(inWindow.length >= 193 && inWindow.length < 220, String(inWindow.length))
   const boundary = NOW - 7 * 24 * HOUR
   for (const item of first.rows.slice(0, 169)) assert.ok((first.lineage.get(item.dispatchId)?.createdAt ?? 0) >= boundary)
 
@@ -86,6 +87,17 @@ test('first use pages just past the 7-day window, later refreshes read only the 
   assert.equal(second.rows[0].dispatchId, name(fresh))
   assert.equal(second.rows.length, 251)
   assert.deepEqual(orca.calls.sort(), [`dispatchShow task_${fresh}`, 'workerList', 'workerList active'])
+})
+
+test('a later cutoff skips the lineage of older workers, but not of one that finished after it', async () => {
+  const orca = fakeHistory(240)
+  const cutoff = NOW - 24 * HOUR
+  const { rows, lineage, complete } = await reader(orca.cli).read(new Set(), cutoff)
+  assert.equal(complete, true)
+  assert.ok(rows.length < 120, String(rows.length))
+  assert.ok(orca.count('dispatchShow') < 70, String(orca.count('dispatchShow')))
+  // Dispatched up to a day before the cutoff: only its lineage can tell when it finished.
+  for (const row of rows.slice(0, 48)) assert.ok(lineage.has(row.dispatchId))
 })
 
 test('a gap wider than one page is filled, so nothing dispatched while the panel was hidden is lost', async () => {

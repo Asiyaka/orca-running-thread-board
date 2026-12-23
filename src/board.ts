@@ -13,8 +13,8 @@ import type { Observation, ObservedSession, ObservedWorker } from './collector.t
 import { agentModelLabel, botAvatarColor, botInitial } from './collector.ts'
 import {
   dismissalBaseline,
+  historyCutoff,
   isWaitingFamily,
-  isWithinRetention,
   makeDismissal,
   noteDigest,
   RETENTION_MS,
@@ -142,7 +142,12 @@ function seconds(from: number, to: number): number {
   return Math.max(0, Math.round((to - from) / 1000))
 }
 
-export function buildBoard(observation: Observation, now: number, memory: BoardMemory = createBoardMemory()): Board {
+export function buildBoard(
+  observation: Observation,
+  now: number,
+  memory: BoardMemory = createBoardMemory(),
+  since: number | null = null,
+): Board {
   const nodes: Record<string, BoardNode> = {}
   const botsById = new Map(observation.bots.map((bot) => [bot.id, bot]))
 
@@ -263,10 +268,11 @@ export function buildBoard(observation: Observation, now: number, memory: BoardM
   }
 
   // Keep live tasks and recently active finished ones, plus the ancestors they hang from.
+  const cutoff = historyCutoff(now, since)
   const keep = new Set<string>()
   for (const node of Object.values(nodes)) {
     if (node.kind !== 'session' && node.kind !== 'worker') continue
-    if (node.status === 'done' && !isWithinRetention(node.activityAt, now)) continue
+    if (node.status === 'done' && (node.activityAt ?? 0) < cutoff) continue
     for (const ancestor of pathUp(nodes, node.id)) keep.add(ancestor.id)
   }
   const board: Board = { nodes: {}, complete: observation.complete }

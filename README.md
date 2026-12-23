@@ -36,6 +36,7 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
 
 - **未结束的任务**一直显示：agent 状态为 `working` / `blocked` / `waiting` 的会话、关联到开放 `needs_you` / `waiting` / `in_progress` 待办的会话（即使 agent 已 `done`），以及处于排队、启动、运行、等待状态的 Worker。
 - **已完成的任务**从最近一次活动起保留 7 天，或直到用户点「关闭」。会话的最近活动取 `max(agent.updatedAt, chat.lastActivityAt)`，Worker 取完成时间。面板没打开、插件没运行时跑完的任务同样会出现。
+- 从 0.1.1 及更早版本升级时，旧看板第一次记录任务之前就已结束的任务不显示，之后有新活动才出现；这个起点满 7 天后自动失效。全新安装直接显示完整 7 天。
 - 超期的会话如果还挂着 7 天内的 Worker，会作为父节点保留。从未使用过的空会话不显示。
 
 三类层级节点使用固定的不同类型色（深/浅主题自适应）：**Bot 靛紫**、**会话 青绿**、**Worker 玫瑰/洋红**；直接工作区伪根保持中性 slate。类型色体现在图标底色/图标墨色、Bot 头像、副标题的类型词（`Bot` / `会话` / `Worker`）、子级连接细线和很淡的行类型底色（浅色主题约 6%、深色约 12%，悬停略加深）；等你处理行以琥珀底色覆盖，等待中（外部等待）行使用更克制的蓝灰 hold 底色，已完成行只保留约 3% / 5.5% 的极淡底色并淡化文字图标。状态标签仍保持独立语义：运行中蓝、等待中蓝灰、等你处理琥珀、排队中 slate、已完成 muted + 绿点，不与类型色混淆。
@@ -98,8 +99,8 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
 - `orca bot item list --bot <name> --status needs_you,waiting,in_progress --limit 100 [--cursor <c>] --json`：每个 Bot 的开放 `needs_you` / `waiting` / `in_progress` item（读取 `number` / `status` / `title` / `chat.id` / `chat.title` / `wait.text` / `wait.at` / `updatedAt`，分页安全最多 5 页/500 条）。启动时先对全部 Bot 做一次初始扫描；之后有活跃会话/Worker 或缓存中带开放 `needs_you`/`waiting`/`in_progress` item 的「热」Bot 约每 15 秒刷新，其余空闲 Bot 约每 2 分钟刷新，单 Bot 请求 single-flight；失败时记一次日志/警告并保留上次缓存，不阻塞其他数据。`planned` / closed 等其他状态不纳入。
 - `orca agent list --json`：全部打开着的 agent 会话，包括已结束的。worker 的 assignee 会话（来自 `resource.endpointIncarnation` / dispatch）不会误显示为普通会话。
 - `orca worktree ps --limit 1000 --json`：通过 worktree 的 `bot` / `botHome` 字段辅助映射 Bot 与工作区，并取会话当前状态的开始时间（`stateStartedAt`）。缓存约 15 秒。
-- `orca orchestration worker-list --limit 100 --full [--cursor] --json`：按创建时间从新到旧分页。启动时及之后每 10 分钟翻到 7 天边界再往前 3 天为止；其余刷新只读最新一页（与已知记录接不上时继续翻，直到接上），并用 `--terminal-state active` 单独读仍在运行的 Worker。
-- `orca orchestration dispatch-show --task <taskId> --json --full`：每个 Worker 的归属会话与派发/完成时间，`worker-list` 不提供这些。每个 Worker 在运行时和结束后各读一次，结束后的结果不再变化，可长期缓存；单次刷新最多花约 6 秒，读不完的下次继续并在面板提示剩余数量。
+- `orca orchestration worker-list --limit 100 --full [--cursor] --json`：按创建时间从新到旧分页。启动时及之后每 10 分钟翻到展示起点（7 天边界或升级起点）再往前 3 天为止；其余刷新只读最新一页（与已知记录接不上时继续翻，直到接上），并用 `--terminal-state active` 单独读仍在运行的 Worker。
+- `orca orchestration dispatch-show --task <taskId> --json --full`：每个 Worker 的归属会话与派发/完成时间，`worker-list` 不提供这些。只读展示起点前 1 天之后派发的（更早的仅在仍运行或其会话近期有活动时才读）。每个 Worker 在运行时和结束后各读一次，结束后的结果不再变化，可长期缓存；单次刷新最多花约 6 秒，读不完的下次继续并在面板提示剩余数量。
 - `orca orchestration task-list --run <runId> --json --brief`：任务标题，按 run 缓存；没有活跃 Worker 的 run 约 1 小时才重读。
 - `orca orchestration worker-show --dispatch <id> --json --full`：有界、带缓存地检查活跃 Worker 的 `observation.agentWait`。
 - 本地 Orca 会话记录数据库（只读）：`$ORCA_USER_DATA_PATH/agent-session-domain.db`（macOS 为 `~/Library/Application Support/Orca/agent-session-domain.db`）中的 `agent_session_records(session_id, record_json)`。使用 Node 26 内置 `node:sqlite` 的 `DatabaseSync(..., { readOnly: true })`，通过 SQL `json_extract` 读取 `$.provider` 与 `$.options.model`（含 `$.model` 兜底），供看板上的会话和已结束的 Worker 显示 agent/model。按 sessionId 缓存，命中 TTL 20 秒、缺失 10 秒；不会在每 2 秒轮询里反复打开或扫描数据库。找不到 DB / `node:sqlite` 不可用 / 数据库忙或锁住 / JSON 损坏时只记一次日志并降级为只显示 agent，绝不影响看板其他数据。
@@ -111,7 +112,7 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
 `orca-plugin.json` 声明：
 
 - `storage:own`：只保存两个 key，互不影响：
-  - `board.dismissed.v1`：关闭记录，唯一的权威数据。读取失败时不会覆盖原值，下次刷新重试；保存失败时在内存中继续生效、在面板提示并于下次刷新重试。
+  - `board.dismissed.v1`：关闭记录（以及升级时的展示起点），唯一的权威数据。读取失败时不会覆盖原值，下次刷新重试；保存失败时在内存中继续生效、在面板提示并于下次刷新重试。
   - `board.cache.workers.v1`：已结束 Worker 的归属缓存，只为省去重启后的逐个读取，上限 128 KiB，超出时舍弃最旧的。丢失、损坏或写入失败都不影响看板内容和关闭记录。
 - `workspace:write`：仅用于「查看」时调用宿主 `workspace.open` / `terminal.focus`。
 
@@ -121,7 +122,7 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
 
 - 仅本地：`--environment local`，不包含其他机器 / 配对服务器。
 - 7 天的覆盖范围取决于 Orca 还能列出什么：`agent list` 和 `bot chats` 都不再返回的会话无法显示，例如已关闭标签的非 Bot 会话、Orca 内部的自动整理会话。
-- 运行超过 3 天、在 7 天窗口之前派发、窗口之内才结束的 Worker，如果插件从未见过它运行，可能不会出现。
+- 展示起点之前派发、运行超过 1 天、起点之后才结束的 Worker，如果插件从未见过它运行、Orca 也不再列出它的会话，可能不会出现。
 - 已完成的会话通常没有耗时，见「状态规则」。
 - 关闭一个运行中的会话后，如果它跑完、又完成了新的一轮，而这期间看板一次都没有刷新，这两次活动无法区分，会话会保持隐藏，直到再有新活动。
 - Worker 标题依赖 `task-list`，失败时回退为工作区名 + dispatch 短 id 或 taskId；Worker 等待检测有约 8 秒缓存，可能略有延迟。

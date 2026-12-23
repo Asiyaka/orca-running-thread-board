@@ -27,10 +27,20 @@ export type DismissalStore = {
   entries: Dismissals
   /** `updatedAt` of the legacy state already merged; null when none has been merged yet. */
   legacyMergedAt: number | null
+  /**
+   * Upgrades only: when the old plugin first saw a task. Tasks that finished before it were never
+   * on the user's board and stay off it. Null for new installs, and once retention passes it.
+   */
+  since: number | null
 }
 
 export function isWithinRetention(activityAt: number | null | undefined, now: number): boolean {
   return typeof activityAt === 'number' && Number.isFinite(activityAt) && now - activityAt <= RETENTION_MS
+}
+
+/** Finished tasks whose last activity is older than this are not shown. */
+export function historyCutoff(now: number, since: number | null): number {
+  return Math.max(now - RETENTION_MS, since ?? 0)
 }
 
 export function isWaitingFamily(status: NodeStatus): boolean {
@@ -95,7 +105,7 @@ export function serializeDismissals(store: DismissalStore): Record<string, unkno
       group[match[2]] = tuple
     }
   }
-  return { version: DISMISSALS_VERSION, legacyMergedAt: store.legacyMergedAt, closed: groups }
+  return { version: DISMISSALS_VERSION, legacyMergedAt: store.legacyMergedAt, since: store.since, closed: groups }
 }
 
 /** Returns null when the value is missing or not a store this version understands. */
@@ -120,7 +130,11 @@ export function parseDismissals(raw: unknown): DismissalStore | null {
     }
   }
   const merged = value.legacyMergedAt
-  return { entries, legacyMergedAt: typeof merged === 'number' && Number.isFinite(merged) ? merged : null }
+  return {
+    entries,
+    legacyMergedAt: typeof merged === 'number' && Number.isFinite(merged) ? merged : null,
+    since: finite(value.since),
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -130,7 +144,9 @@ const STATUSES = new Set<string>(Object.keys(STATUS_CODES))
 
 // Reads the closing records out of a legacy state. Nodes hidden only through a closed ancestor
 // get a record of their own, because the new board no longer remembers which nodes it had seen.
-export function readLegacyDismissals(raw: unknown): { entries: Dismissals; updatedAt: number } | null {
+export function readLegacyDismissals(
+  raw: unknown,
+): { entries: Dismissals; updatedAt: number; since: number | null } | null {
   const state = record(raw)
   const dismissed = record(state?.dismissed)
   if (!state || !dismissed || state.version !== 1) return null
@@ -171,11 +187,19 @@ export function readLegacyDismissals(raw: unknown): { entries: Dismissals; updat
       parent = record(nodes[parent])?.parentId
     }
   }
-  return { entries, updatedAt: finite(state.updatedAt) ?? 0 }
+  const updatedAt = finite(state.updatedAt) ?? 0
+  let since: number | null = null
+  for (const node of Object.values(nodes)) {
+    const seenAt = finite(record(node)?.firstSeenAt)
+    // A task cannot have been seen after the state was last saved.
+    if (seenAt !== null && seenAt <= updatedAt) since = Math.min(since ?? seenAt, seenAt)
+  }
+  return { entries, updatedAt, since }
 }
 
 // Merges legacy closings once per legacy state. Repeating it is a no-op; if the user rolled back,
 // closed more tasks and upgraded again, only closings made since the previous merge are added.
+// `since` is set by the first merge alone.
 export function mergeLegacyDismissals(store: DismissalStore, raw: unknown): { store: DismissalStore; changed: boolean } {
   const legacy = readLegacyDismissals(raw)
   if (!legacy) return { store, changed: false }
@@ -186,5 +210,6 @@ export function mergeLegacyDismissals(store: DismissalStore, raw: unknown): { st
     if (mergedAt !== null && entry.at <= mergedAt) continue
     if (!entries[id] || entries[id].at < entry.at) entries[id] = entry
   }
-  return { store: { entries, legacyMergedAt: legacy.updatedAt }, changed: true }
+  const since = mergedAt === null ? legacy.since : store.since
+  return { store: { entries, legacyMergedAt: legacy.updatedAt, since }, changed: true }
 }

@@ -150,6 +150,33 @@ test('running, waiting and open-item tasks ignore the 7-day limit', () => {
   ])
 })
 
+test('after an upgrade, tasks finished before the old board began are left out until active again', () => {
+  const since = T0 - DAY
+  const early = { createdAt: since - 9_000, activityAt: since - 1 }
+  const observation = (patch: Parameters<typeof observedSession>[1] = {}) => makeObservation({
+    sessions: [
+      observedSession('early', { ...early, status: 'done', ...patch }),
+      observedSession('edge', { ...early, status: 'done', activityAt: since }),
+      observedSession('early-run', early),
+      observedSession('early-item', { ...early, status: 'waiting_external', waitNote: '等待中 Item #7' }),
+      observedSession('early-parent', { ...early, status: 'done' }),
+    ],
+    workers: [
+      observedWorker('w-early', { creatorSessionId: 'early-parent', status: 'done', startedAt: since - 9_000, finishedAt: since - 1 }),
+      observedWorker('w-across', { creatorSessionId: 'early-parent', status: 'done', startedAt: since - 9_000, finishedAt: since + 1 }),
+    ],
+  })
+  const ids = (from: number | null, now = T0, patch = {}) => Object.keys(buildBoard(observation(patch), now, undefined, from).nodes)
+    .filter((id) => !id.startsWith('bot:')).sort()
+  const shown = ['session:early-item', 'session:early-parent', 'session:early-run', 'session:edge', 'worker:w-across']
+  assert.deepEqual(ids(since), shown)
+  assert.deepEqual(ids(since, T0, { activityAt: T0 - 5 }), ['session:early', ...shown])
+  assert.deepEqual(ids(null), ['session:early', ...shown, 'worker:w-early'])
+  // Past 7 days the start no longer matters.
+  const later = since + RETENTION_MS + 1
+  assert.deepEqual(ids(since, later), ids(null, later))
+})
+
 test('active to finished keeps tasks, computes durations and derives root state', () => {
   const sim = simulate()
   const worker = { startedAt: T0 - 5_000, createdAt: T0 - 5_000 }
