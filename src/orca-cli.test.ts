@@ -8,7 +8,9 @@ import {
   cleanEnv,
   createOrcaCliClient,
   execJson,
+  findOrcaCli,
   launchDeepLink,
+  orcaCliCandidates,
 } from './orca-cli.ts'
 
 test('read commands always pin local environment and validate unsafe arguments', () => {
@@ -149,4 +151,41 @@ test('execJson unwraps the {ok,result,error} envelope and enforces timeout', asy
     execJson(process.execPath, ['-e', 'setTimeout(() => process.stdout.write("{}"), 5000)'], { timeoutMs: 80 }),
     (error: any) => error?.code === 'timeout',
   )
+})
+
+
+test('windows CLI discovery probes orca.exe, reads Path/PATH and falls back to LOCALAPPDATA', () => {
+  const env = {
+    Path: '"C:\\Users\\me\\AppData\\Local\\Programs\\orca\\resources\\bin";C:\\Tools',
+    LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local',
+  }
+  const candidates = orcaCliCandidates(env, 'win32')
+  assert.ok(candidates.includes('C:\\Tools\\orca.exe'))
+  assert.ok(candidates.includes('C:\\Tools\\orca-ide.exe'))
+  assert.ok(candidates.includes('C:\\Users\\me\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'))
+  assert.ok(candidates.includes('C:\\Users\\me\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca-ide.exe'))
+  assert.ok(candidates.every((candidate) => candidate.endsWith('.exe')))
+  assert.ok(!candidates.includes('C:\\Tools\\orca'))
+
+  // Only the extensionless name existing must not mask the Windows lookup.
+  const found = findOrcaCli(env, 'win32', (candidate) => candidate === 'C:\\Tools\\orca.exe' ? 'C:\\Tools\\orca.exe' : null)
+  assert.equal(found, 'C:\\Tools\\orca.exe')
+
+  // Lower/mixed-case PATH variable names still resolve.
+  const upper = orcaCliCandidates({ PATH: 'C:\\Tools', LOCALAPPDATA: 'C:\\Users\\me\\AppData\\Local' }, 'win32')
+  assert.ok(upper.includes('C:\\Tools\\orca.exe'))
+
+  // Fallback to USERPROFILE-derived LocalAppData when LOCALAPPDATA is absent.
+  const derived = orcaCliCandidates({ Path: 'C:\\Tools', USERPROFILE: 'C:\\Users\\me' }, 'win32')
+  assert.ok(derived.includes('C:\\Users\\me\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'))
+})
+
+test('windows CLI discovery keeps RTB_ORCA_BIN as an explicit override', () => {
+  const env = { RTB_ORCA_BIN: 'C:\\custom\\orca', Path: 'C:\\Tools' }
+  const candidates = orcaCliCandidates(env, 'win32')
+  assert.equal(candidates[0], 'C:\\custom\\orca')
+  assert.equal(candidates[1], 'C:\\custom\\orca.exe')
+  assert.ok(candidates.includes('C:\\Tools\\orca.exe'))
+  const found = findOrcaCli(env, 'win32', (candidate) => candidate === 'C:\\custom\\orca.exe' ? 'C:\\custom\\orca.exe' : null)
+  assert.equal(found, 'C:\\custom\\orca.exe')
 })
