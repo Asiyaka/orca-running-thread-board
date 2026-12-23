@@ -10,8 +10,12 @@ import {
   parseDispatchTime,
   workerIsActive,
 } from './collector.ts'
-import { buildSnapshot, createEmptyState, dismissNode, loadState, reconcile } from './board.ts'
-import { BOT_QA, BOT_DEV, CHATS, WORKTREES, activeWorker, agent, dispatch } from './fixtures.ts'
+import { buildBoard, buildSnapshot, createBoardMemory, dismissNode, reviewDismissals } from './board.ts'
+import type { Observation } from './collector.ts'
+import type { Dismissals } from './dismissals.ts'
+import { BOT_QA, BOT_DEV, CHATS, WORKTREES, activeWorker, agent, dispatch, finishedWorker } from './fixtures.ts'
+
+const snapshotOf = (observation: Observation, now: number) => buildSnapshot(buildBoard(observation, now), {}, now)
 
 test('parseDispatchTime handles UTC strings, seconds and milliseconds', () => {
   assert.equal(parseDispatchTime('2026-12-22 05:00:32'), Date.parse('2026-12-22T05:00:32Z'))
@@ -93,7 +97,7 @@ test('collector normalizes bots/chats/agents/workers and attaches dual lineage',
 
   // Plain sessions: assignee sessions are excluded; direct session falls to pseudo-root mapping.
   const plainIds = observation.sessions.map((session) => session.orcaSessionId).sort()
-  assert.deepEqual(plainIds, ['chat-task-dev', 'sess-direct-1', 'sess-wait-1'])
+  assert.deepEqual(plainIds, ['chat-task-dev', 'sess-direct-1', 'sess-done-creator', 'sess-wait-1'])
 
   const botSession = observation.sessions.find((session) => session.orcaSessionId === 'chat-task-dev')
   assert.ok(botSession)
@@ -119,7 +123,7 @@ test('collector normalizes bots/chats/agents/workers and attaches dual lineage',
   // Mapped to the bot through the worktree's bot field even without a chat hit.
   assert.equal(waiting.botName, '开发工程师')
 
-  // Active workers only: succeeded worker ignored, lineage and titles normalized.
+  // The succeeded worker has no lineage here, so there is nothing to show it by; the live ones do.
   assert.deepEqual(observation.workers.map((worker) => worker.dispatchId).sort(), ['ctx_d1', 'ctx_d2', 'ctx_qa'])
   const d1 = observation.workers.find((worker) => worker.dispatchId === 'ctx_d1')
   assert.ok(d1)
@@ -142,8 +146,7 @@ test('collector normalizes bots/chats/agents/workers and attaches dual lineage',
   assert.equal(observation.sessionMeta['sess-done-creator'].botName, '测试工程师')
 
   // Hierarchy assembled by the board: worker attaches to bot chat session; nested worker under parent.
-  const { state } = reconcile(createEmptyState(0), observation, 2_000_000)
-  const snapshot = buildSnapshot(state, 2_000_000)
+  const snapshot = snapshotOf(observation, 2_000_000)
   const devRoot = snapshot.roots.find((root) => root.id === 'bot:bot-dev')
   assert.ok(devRoot)
   const chatNode = devRoot.children.find((child) => child.id === 'session:chat-task-dev')
@@ -262,8 +265,7 @@ test('waiting and queued mapping covers agents, worker-show observation and proj
   assert.equal(cleared.workers[0].status, 'working')
 
   // Stats: waiting counts waiting nodes; queued is separate from running workers.
-  const { state } = reconcile(createEmptyState(0), observation, 1_500_000)
-  const snapshot = buildSnapshot(state, 1_500_000)
+  const snapshot = snapshotOf(observation, 1_500_000)
   assert.equal(snapshot.stats.liveSessions, 1)
   assert.equal(snapshot.stats.queuedWorkers, 1)
   assert.equal(snapshot.stats.runningWorkers, 2)
@@ -308,40 +310,48 @@ test('group chat member and folder/workspace mapping caveats stay best-effort', 
   assert.equal(orphan.name, '无聊天记录')
 })
 
-test('finished workers never seed a fresh board and never appear after restart (no backfill)', () => {
-  const now = 3_000_000
-  const finished = activeWorker({
-    dispatchId: 'ctx_done',
-    taskId: 'task_done',
-    workerState: 'succeeded',
-    dispatchStatus: 'completed',
-    terminalState: 'released',
-    projection: {
-      provider: { id: 'pi', model: 'gpt-5' },
-      stage: { worker: 'succeeded', dispatch: 'completed', activity: 'unknown' },
-      outcome: 'succeeded',
-      liveness: { verdict: 'exited' },
-    },
-  })
+test('finished workers with known lineage are reported with their real times and agent', () => {
   const observation = buildObservation({
-    now,
+    now: Date.parse('2026-12-22T06:00:00Z'),
     bots: [BOT_DEV],
     chats: CHATS,
     agents: [agent({ orcaSessionId: 'chat-task-dev' })],
     worktrees: WORKTREES,
-    workers: [finished],
-    dispatches: { task_done: dispatch({ id: 'ctx_done', task_id: 'task_done', assignee_orca_session_id: 'done-assignee' }) },
+    workers: [
+      finishedWorker({ dispatchId: 'ctx_done', taskId: 'task_done' }),
+      finishedWorker({ dispatchId: 'ctx_pending', taskId: 'task_pending' }),
+    ],
+    dispatches: {
+      ctx_done: dispatch({ id: 'ctx_done', task_id: 'task_done', completed_at: '2026-12-22T05:10:00.000Z' }),
+    },
+    taskTitles: { run_1: { task_done: '已完成的任务' } },
+    sessionModels: { 'assignee-ctx_done': { provider: 'pi', model: 'gpt-5', createdAt: null } },
   })
-  assert.deepEqual(observation.workers, [])
-  const first = reconcile(createEmptyState(0), observation, now)
-  // The active agent session (chat-task-dev) may show; the finished worker must not.
-  const snapshot = buildSnapshot(first.state, now)
-  assert.ok(!JSON.stringify(snapshot).includes('ctx_done'))
-  // Simulate a worker restart with the same no-active observation: still no finished worker.
-  const restarted = reconcile(JSON.parse(JSON.stringify(first.state)), observation, now + 60_000)
-  assert.ok(!JSON.stringify(buildSnapshot(restarted.state, now + 60_000)).includes('ctx_done'))
+  // One whose lineage is still being read is held back rather than shown in the wrong place.
+  assert.deepEqual(observation.workers.map((worker) => worker.dispatchId), ['ctx_done'])
+  const [worker] = observation.workers
+  assert.equal(worker.status, 'done')
+  assert.equal(worker.name, '已完成的任务')
+  assert.equal(worker.agentLabel, 'pi · gpt-5')
+  assert.equal(worker.startedAt, Date.parse('2026-12-22T05:00:32Z'))
+  assert.equal(worker.finishedAt, Date.parse('2026-12-22T05:10:00Z'))
+  assert.equal(worker.creatorSessionId, 'chat-task-dev')
 })
 
+test('a retried task keeps each dispatch on its own record', () => {
+  const observation = buildObservation({
+    now: Date.parse('2026-12-22T06:00:00Z'),
+    bots: [BOT_DEV], chats: CHATS, agents: [], worktrees: WORKTREES,
+    workers: [finishedWorker({ dispatchId: 'ctx_second', taskId: 'task_same' }), finishedWorker({ dispatchId: 'ctx_first', taskId: 'task_same' })],
+    dispatches: {
+      ctx_second: dispatch({ id: 'ctx_second', created_at: '2026-12-22 05:30:00' }),
+      ctx_first: dispatch({ id: 'ctx_first', created_at: '2026-12-22 05:00:00' }),
+    },
+  })
+  assert.deepEqual(observation.workers.map((worker) => worker.createdAt), [
+    Date.parse('2026-12-22T05:30:00Z'), Date.parse('2026-12-22T05:00:00Z'),
+  ])
+})
 
 test('sessions normalize provider/model for bot chats, direct sessions and synthesized parents', () => {
   const agents = [
@@ -382,12 +392,12 @@ test('sessions normalize provider/model for bot chats, direct sessions and synth
       run_1: { ctx_ghost: '幽灵任务' },
     },
     sessionModels: {
-      'chat-task-dev': { provider: 'pi', model: 'easyrouter-agent/deepseek-v4.1-flash' },
-      'sess-direct-1': { provider: 'claude', model: 'claude-opus-5-5' },
-      'sess-opencode': { provider: 'opencode', model: null },
-      'sess-only-model': { provider: null, model: 'only-model' },
-      'sess-done-creator': { provider: 'pi', model: 'model-synth' },
-      'ghost-session': { provider: 'codex', model: 'gpt-6.1-sol' },
+      'chat-task-dev': { provider: 'pi', model: 'easyrouter-agent/deepseek-v4.1-flash', createdAt: null },
+      'sess-direct-1': { provider: 'claude', model: 'claude-opus-5-5', createdAt: null },
+      'sess-opencode': { provider: 'opencode', model: null, createdAt: null },
+      'sess-only-model': { provider: null, model: 'only-model', createdAt: null },
+      'sess-done-creator': { provider: 'pi', model: 'model-synth', createdAt: null },
+      'ghost-session': { provider: 'codex', model: 'gpt-6.1-sol', createdAt: null },
     },
   })
 
@@ -421,8 +431,7 @@ test('sessions normalize provider/model for bot chats, direct sessions and synth
   assert.equal(ghost.agent, 'codex')
   assert.equal(ghost.model, 'gpt-6.1-sol')
 
-  const { state } = reconcile(createEmptyState(0), observation, 2_500_000)
-  const snapshot = buildSnapshot(state, 2_500_000)
+  const snapshot = snapshotOf(observation, 2_500_000)
   const devRoot = snapshot.roots.find((root) => root.id === 'bot:bot-dev')
   assert.ok(devRoot)
   const chatNode = devRoot.children.find((child) => child.id === 'session:chat-task-dev')
@@ -492,10 +501,10 @@ test('live collector queries models only for active sessions and worker creators
   const fakeReader = {
     async get(ids: string[]) {
       modelCalls.push(ids.slice().sort())
-      const out: Record<string, { provider: string | null; model: string | null }> = {}
+      const out: Record<string, { provider: string | null; model: string | null; createdAt: number | null }> = {}
       for (const id of ids) {
-        if (id === 'sess-direct-1') out[id] = { provider: 'claude', model: modelValue }
-        if (id === 'ghost-session') out[id] = { provider: 'pi', model: 'ghost-model' }
+        if (id === 'sess-direct-1') out[id] = { provider: 'claude', model: modelValue, createdAt: null }
+        if (id === 'ghost-session') out[id] = { provider: 'pi', model: 'ghost-model', createdAt: null }
       }
       return out
     },
@@ -624,7 +633,7 @@ test('needs_you items mark done bot/direct sessions waiting and synthesize missi
     worktrees: WORKTREES,
     workers: [],
     sessionModels: {
-      'ghost-chat-400': { provider: 'codex', model: 'gpt-6.1-sol' },
+      'ghost-chat-400': { provider: 'codex', model: 'gpt-6.1-sol', createdAt: null },
     },
     needsYou,
   })
@@ -656,8 +665,7 @@ test('needs_you items mark done bot/direct sessions waiting and synthesize missi
   assert.equal(ghost.agent, 'codex')
   assert.equal(ghost.model, 'gpt-6.1-sol')
 
-  const { state } = reconcile(createEmptyState(0), observation, 3_000_000)
-  const snapshot = buildSnapshot(state, 3_000_000)
+  const snapshot = snapshotOf(observation, 3_000_000)
   const devRoot = snapshot.roots.find((root) => root.id === 'bot:bot-dev')
   assert.ok(devRoot)
   assert.equal(devRoot.status, 'working')
@@ -676,65 +684,57 @@ test('needs_you items mark done bot/direct sessions waiting and synthesize missi
   assert.equal(snapshot.stats.waiting, 3)
 })
 
-test('needs_you items revive persisted done/dismissed sessions and finish once resolved', () => {
-  const baseAgents = [
-    agent({ orcaSessionId: 'chat-task-dev', state: 'working', worktreeId: 'folder:bot-dev', title: '开发工程师' }),
-  ]
-  const waitingItem = [{
+/** Refreshes from raw input while closing records and in-process memory carry over. */
+function player() {
+  const memory = createBoardMemory()
+  let board = buildBoard({ bots: [], sessions: [], sessionMeta: {}, workers: [], warnings: [], complete: true }, 0, memory)
+  const run = {
+    closed: {} as Dismissals,
+    refresh(input: Omit<Parameters<typeof buildObservation>[0], 'bots' | 'chats' | 'worktrees' | 'workers'>) {
+      board = buildBoard(buildObservation({ bots: [BOT_DEV], chats: CHATS, worktrees: WORKTREES, workers: [], ...input }), input.now, memory)
+      run.closed = reviewDismissals(board, run.closed, input.now).dismissals
+      return buildSnapshot(board, run.closed, input.now)
+    },
+    close(id: string, now: number) {
+      run.closed = dismissNode(board, run.closed, id, now).dismissals
+      return buildSnapshot(board, run.closed, now)
+    },
+  }
+  return run
+}
+
+const taskAgent = (state: 'working' | 'done', updatedAt: number) => [
+  agent({ orcaSessionId: 'chat-task-dev', state, worktreeId: 'folder:bot-dev', title: '开发工程师', updatedAt }),
+]
+
+test('needs_you items keep finished sessions waiting, revive closed ones and finish once resolved', () => {
+  const needsYou = [{
     status: 'needs_you', botId: 'bot-dev', botName: '开发工程师', number: 218, title: '落地 T04',
     chatId: 'chat-task-dev', chatTitle: '需求接单：DEMO-103', updatedAt: null,
   }]
-  let now = 4_000_000
-  let { state } = reconcile(createEmptyState(0), buildObservation({
-    now, bots: [BOT_DEV], chats: CHATS, agents: baseAgents, worktrees: WORKTREES, workers: [],
-  }), now)
-  assert.equal(buildSnapshot(state, now).roots[0].children[0].status, 'working')
+  const board = player()
+  const t0 = Date.parse('2026-12-22T05:00:00Z')
+  let snapshot = board.refresh({ now: t0, agents: taskAgent('working', t0) })
+  assert.equal(snapshot.roots[0].children[0].status, 'working')
 
   // Agent finished and the needs_you item appears in the same refresh: waiting, not done.
-  now += 5_000
-  const doneAgents = [agent({ orcaSessionId: 'chat-task-dev', state: 'done', worktreeId: 'folder:bot-dev', title: '开发工程师' })]
-  state = reconcile(state, buildObservation({
-    now, bots: [BOT_DEV], chats: CHATS, agents: doneAgents, worktrees: WORKTREES, workers: [], needsYou: waitingItem,
-  }), now).state
-  let snapshot = buildSnapshot(state, now)
+  const agents = taskAgent('done', t0 + 5_000)
+  snapshot = board.refresh({ now: t0 + 6_000, agents, needsYou })
   assert.equal(snapshot.roots[0].status, 'working')
-  let sessionNode = snapshot.roots[0].children.find((child) => child.id === 'session:chat-task-dev')
-  assert.ok(sessionNode)
-  assert.equal(sessionNode.status, 'waiting')
-  assert.equal(sessionNode.waitNote, '等你处理 Item #218')
+  assert.equal(snapshot.roots[0].children[0].status, 'waiting')
+  assert.equal(snapshot.roots[0].children[0].waitNote, '等你处理 Item #218')
   assert.equal(snapshot.stats.waiting, 1)
 
-  // Item resolved while agent stays done: transitions to done normally.
-  now += 5_000
-  state = reconcile(state, buildObservation({
-    now, bots: [BOT_DEV], chats: CHATS, agents: doneAgents, worktrees: WORKTREES, workers: [],
-  }), now).state
-  snapshot = buildSnapshot(state, now)
+  snapshot = board.refresh({ now: t0 + 10_000, agents })
   assert.equal(snapshot.roots[0].status, 'done')
-  sessionNode = snapshot.roots[0].children.find((child) => child.id === 'session:chat-task-dev')
-  assert.ok(sessionNode)
-  assert.equal(sessionNode.status, 'done')
-  assert.equal(sessionNode.durationSec, 10)
+  assert.equal(snapshot.roots[0].children[0].status, 'done')
 
-  // Dismiss the finished Bot root, then a new needs_you item revives the session and ancestors.
-  const dismissedRoot = dismissNode(state, 'bot:bot-dev', now)
-  assert.equal(dismissedRoot.changed, true)
-  assert.deepEqual(buildSnapshot(dismissedRoot.state, now).roots, [])
-  state = dismissedRoot.state
-  now += 5_000
-  state = reconcile(state, buildObservation({
-    now, bots: [BOT_DEV], chats: CHATS, agents: doneAgents, worktrees: WORKTREES, workers: [], needsYou: waitingItem,
-  }), now).state
-  assert.equal(state.dismissed['bot:bot-dev'], undefined)
-  assert.equal(state.dismissed['session:chat-task-dev'], undefined)
-  snapshot = buildSnapshot(state, now)
-  const root = snapshot.roots.find((node) => node.id === 'bot:bot-dev')
-  assert.ok(root)
-  assert.equal(root.status, 'working')
-  const revived = root.children.find((child) => child.id === 'session:chat-task-dev')
-  assert.ok(revived)
-  assert.equal(revived.status, 'waiting')
-  assert.equal(revived.waitNote, '等你处理 Item #218')
+  // Close the finished Bot root; a new needs_you item brings the session and its Bot back.
+  assert.deepEqual(board.close('bot:bot-dev', t0 + 11_000).roots, [])
+  snapshot = board.refresh({ now: t0 + 15_000, agents, needsYou })
+  assert.deepEqual(board.closed, {})
+  assert.equal(snapshot.roots[0].status, 'working')
+  assert.equal(snapshot.roots[0].children[0].status, 'waiting')
 })
 
 test('live collector fetches needs_you items with hot/idle TTLs and graceful failure', async () => {
@@ -832,8 +832,8 @@ test('collector uses real session and dispatch creation times with safe fallback
       resource: { worktreeId: 'wt-dev-1', terminalHandle: 'term_ctx_dispatch', endpointIncarnation: 'structured:assignee-d' },
     }),
     activeWorker({
-      dispatchId: 'ctx_hint', taskId: 'task_hint', runId: 'run_1',
-      resource: { worktreeId: 'wt-dev-1', terminalHandle: 'term_ctx_hint', endpointIncarnation: 'structured:assignee-h' },
+      dispatchId: 'ctx_undated', taskId: 'task_undated', runId: 'run_1',
+      resource: { worktreeId: 'wt-dev-1', terminalHandle: 'term_ctx_undated', endpointIncarnation: 'structured:assignee-h' },
     }),
     activeWorker({
       dispatchId: 'ctx_raw', taskId: 'task_raw', runId: 'run_1',
@@ -854,14 +854,11 @@ test('collector uses real session and dispatch creation times with safe fallback
         creator_orca_session_id: 'sess-created', assignee_orca_session_id: 'assignee-d',
         created_at: '2026-12-22 04:00:00', dispatched_at: '2026-12-22 05:00:00',
       }),
-      task_hint: dispatch({
-        id: 'ctx_hint', task_id: 'task_hint',
+      task_undated: dispatch({
+        id: 'ctx_undated', task_id: 'task_undated',
         creator_orca_session_id: 'sess-created', assignee_orca_session_id: 'assignee-h',
         created_at: null, dispatched_at: null,
       }),
-    },
-    hints: {
-      ctx_hint: { startedAt: 1_700_000_000_000, createdAt: 1_650_000_000_000 },
     },
     sessionModels: {
       'sess-created': { provider: 'pi', model: 'm', createdAt: 1_500_000_000_000 },
@@ -877,10 +874,10 @@ test('collector uses real session and dispatch creation times with safe fallback
   assert.ok(fromDispatch)
   assert.equal(fromDispatch.createdAt, created)
   assert.equal(fromDispatch.startedAt, dispatched)
-  const fromHint = observation.workers.find((worker) => worker.dispatchId === 'ctx_hint')
-  assert.ok(fromHint)
-  assert.equal(fromHint.createdAt, 1_650_000_000_000)
-  assert.equal(fromHint.startedAt, 1_700_000_000_000)
+  const undated = observation.workers.find((worker) => worker.dispatchId === 'ctx_undated')
+  assert.ok(undated)
+  assert.equal(undated.createdAt, null)
+  assert.equal(undated.startedAt, null)
   const fromRaw = observation.workers.find((worker) => worker.dispatchId === 'ctx_raw')
   assert.ok(fromRaw)
   assert.equal(fromRaw.createdAt, rawCreated)
@@ -891,46 +888,6 @@ test('collector uses real session and dispatch creation times with safe fallback
   const ghost = observation.sessions.find((item) => item.orcaSessionId === 'ghost-created')
   assert.ok(ghost)
   assert.equal(ghost.createdAt, 1_400_000_000_000)
-  assert.equal(observation.sessionCreatedAt?.['sess-created'], 1_500_000_000_000)
-  assert.equal(observation.sessionCreatedAt?.['ghost-created'], 1_400_000_000_000)
-})
-
-test('live collector includes tracked session ids for bounded cached createdAt backfill', async () => {
-  const modelCalls: string[][] = []
-  const fakeCli = {
-    async run(command: string) {
-      switch (command) {
-        case 'botList': return { bots: [BOT_DEV] }
-        case 'worktreePs': return { worktrees: WORKTREES }
-        case 'agentList': return { agents: [] }
-        case 'workerList': return { workers: [], nextCursor: null }
-        case 'botChats': return { chats: [] }
-        case 'botItems': return { items: [] }
-        default: return {}
-      }
-    },
-    async openBotChat() { return { opened: true } },
-    async activateWorktree() { return { ok: true } },
-  }
-  const fakeReader = {
-    async get(ids: string[]) {
-      modelCalls.push(ids.slice().sort())
-      const out: Record<string, { provider: null; model: null; createdAt: number }> = {}
-      for (const id of ids) {
-        if (id === 'finished-session') out[id] = { provider: null, model: null, createdAt: 1_234_567_890 }
-      }
-      return out
-    },
-  }
-  const collector = createLiveCollector({
-    cli: fakeCli as any,
-    sessionModelReader: fakeReader,
-    now: () => 1_000_000,
-    log: () => {},
-  })
-  const observation = await collector.collect({}, ['finished-session'])
-  assert.deepEqual(modelCalls[0], ['finished-session'])
-  assert.equal(observation.sessionCreatedAt?.['finished-session'], 1_234_567_890)
 })
 
 test('open bot items normalize waiting/in_progress statuses with collapsed wait text and 等待中 notes', () => {
@@ -1072,104 +1029,55 @@ test('in_progress items mark done sessions waiting_external, keep active work an
   assert.equal(knownChat.name, '独立验收')
 })
 
-test('in_progress waiting_external persists, revives dismissed sessions and resolves to done; active workers stay working', () => {
-  const base = 6_000_000
+test('in_progress items keep finished sessions 等待中, revive closed ones and resolve to done', () => {
   const inProgressItem = {
     status: 'in_progress', botId: 'bot-dev', botName: '开发工程师', number: 227,
     title: '修复登录流程异常（DEMO-104）', chatId: 'chat-task-dev',
     chatTitle: '修复登录问题', updatedAt: 1797947836837,
   }
-  const workingAgents = [agent({ orcaSessionId: 'chat-task-dev', state: 'working', worktreeId: 'folder:bot-dev', title: '开发工程师' })]
-  const doneAgents = [agent({ orcaSessionId: 'chat-task-dev', state: 'done', worktreeId: 'folder:bot-dev', title: '开发工程师' })]
-  let state = reconcile(createEmptyState(0), buildObservation({
-    now: base, bots: [BOT_DEV], chats: CHATS, agents: workingAgents, worktrees: WORKTREES, workers: [],
-  }), base).state
+  const board = player()
+  const t0 = Date.parse('2026-12-22T05:00:00Z')
+  board.refresh({ now: t0, agents: taskAgent('working', t0) })
 
   // Agent finished while the linked item is still in_progress: waiting_external, not done.
-  let now = base + 5_000
-  state = reconcile(state, buildObservation({
-    now, bots: [BOT_DEV], chats: CHATS, agents: doneAgents, worktrees: WORKTREES, workers: [], botItems: [inProgressItem],
-  }), now).state
-  let snapshot = buildSnapshot(state, now)
-  let root = snapshot.roots.find((node) => node.id === 'bot:bot-dev')
-  assert.ok(root)
-  assert.equal(root.status, 'working')
-  let session = root.children.find((node) => node.id === 'session:chat-task-dev')
-  assert.ok(session)
-  assert.equal(session.status, 'waiting_external')
-  assert.equal(session.waitNote, '等待中 Item #227')
-  assert.deepEqual(session.waitItem, { botId: 'bot-dev', number: 227 })
+  const agents = taskAgent('done', t0 + 4_000)
+  let snapshot = board.refresh({ now: t0 + 5_000, agents, botItems: [inProgressItem] })
+  assert.equal(snapshot.roots[0].status, 'working')
+  assert.equal(snapshot.roots[0].children[0].status, 'waiting_external')
+  assert.equal(snapshot.roots[0].children[0].waitNote, '等待中 Item #227')
+  assert.deepEqual(snapshot.roots[0].children[0].waitItem, { botId: 'bot-dev', number: 227 })
   assert.equal(snapshot.stats.waitingExternal, 1)
 
-  // Persisted state round-trips the waiting_external status and note.
-  const loaded = loadState(JSON.parse(JSON.stringify(state)), now + 200)
-  assert.equal(loaded.nodes['session:chat-task-dev'].status, 'waiting_external')
-  assert.equal(loaded.nodes['session:chat-task-dev'].waitNote, '等待中 Item #227')
-  assert.deepEqual(loaded.nodes['session:chat-task-dev'].waitItem, { botId: 'bot-dev', number: 227 })
-
-  // An active worker descendant outranks waiting_external even with in_progress item.
-  const workerNow = now + 1_000
-  const withWorker = reconcile(createEmptyState(0), buildObservation({
-    now: workerNow,
+  // An active worker descendant outranks waiting_external even with an in_progress item.
+  const withWorker = snapshotOf(buildObservation({
+    now: t0 + 6_000,
     bots: [BOT_DEV],
     chats: CHATS,
-    agents: doneAgents,
+    agents,
     worktrees: WORKTREES,
     workers: [activeWorker({ dispatchId: 'ctx_demo', taskId: 'task_ctx_demo', runId: 'run_1' })],
     dispatches: { task_ctx_demo: dispatch({ id: 'ctx_demo', task_id: 'task_ctx_demo', creator_orca_session_id: 'chat-task-dev' }) },
     botItems: [inProgressItem],
-  }), workerNow).state
-  const workerSession = buildSnapshot(withWorker, workerNow).roots
-    .flatMap((node) => node.children)
-    .find((node) => node.id === 'session:chat-task-dev')
-  assert.ok(workerSession)
-  assert.equal(workerSession.status, 'working')
-  assert.equal(workerSession.waitNote, null)
+  }), t0 + 6_000).roots[0].children[0]
+  assert.equal(withWorker.id, 'session:chat-task-dev')
+  assert.equal(withWorker.status, 'working')
+  assert.equal(withWorker.waitNote, null)
 
   // Item resolves: normal done transition resumes.
-  now += 5_000
-  state = reconcile(state, buildObservation({
-    now, bots: [BOT_DEV], chats: CHATS, agents: doneAgents, worktrees: WORKTREES, workers: [],
-  }), now).state
-  snapshot = buildSnapshot(state, now)
-  root = snapshot.roots.find((node) => node.id === 'bot:bot-dev')
-  assert.ok(root)
-  assert.equal(root.status, 'done')
-  assert.equal(snapshot.roots[0].children.find((node) => node.id === 'session:chat-task-dev')?.status, 'done')
+  snapshot = board.refresh({ now: t0 + 10_000, agents })
+  assert.equal(snapshot.roots[0].status, 'done')
 
-  // Dismissed done node revives when the in_progress item reappears.
-  const hidden = dismissNode(state, 'bot:bot-dev', now + 100)
-  assert.equal(hidden.changed, true)
-  now += 5_000
-  state = reconcile(hidden.state, buildObservation({
-    now, bots: [BOT_DEV], chats: CHATS, agents: doneAgents, worktrees: WORKTREES, workers: [], botItems: [inProgressItem],
-  }), now).state
-  assert.equal(state.dismissed['bot:bot-dev'], undefined)
-  assert.equal(state.dismissed['session:chat-task-dev'], undefined)
-  snapshot = buildSnapshot(state, now)
-  root = snapshot.roots.find((node) => node.id === 'bot:bot-dev')
-  assert.ok(root)
-  assert.equal(root.status, 'working')
-  assert.equal(root.children.find((node) => node.id === 'session:chat-task-dev')?.status, 'waiting_external')
+  // A closed finished session revives when the in_progress item reappears.
+  assert.deepEqual(board.close('bot:bot-dev', t0 + 10_100).roots, [])
+  snapshot = board.refresh({ now: t0 + 15_000, agents, botItems: [inProgressItem] })
+  assert.deepEqual(board.closed, {})
+  assert.equal(snapshot.roots[0].children[0].status, 'waiting_external')
 
-  // Hidden waiting_external node revives when the item note changes to a new item.
-  const hiddenWaiting = dismissNode(state, 'session:chat-task-dev', now + 100)
-  assert.equal(hiddenWaiting.changed, true)
-  now += 5_000
-  state = reconcile(hiddenWaiting.state, buildObservation({
-    now,
-    bots: [BOT_DEV],
-    chats: CHATS,
-    agents: doneAgents,
-    worktrees: WORKTREES,
-    workers: [],
-    botItems: [{ ...inProgressItem, number: 228, title: '后续 Item' }],
-  }), now).state
-  assert.equal(state.dismissed['session:chat-task-dev'], undefined)
-  session = buildSnapshot(state, now).roots[0].children.find((node) => node.id === 'session:chat-task-dev')
-  assert.ok(session)
-  assert.equal(session.status, 'waiting_external')
-  assert.equal(session.waitNote, '等待中 Item #228')
+  // A closed waiting session revives when its item changes to a new one, not before.
+  board.close('session:chat-task-dev', t0 + 15_100)
+  assert.deepEqual(board.refresh({ now: t0 + 16_000, agents, botItems: [inProgressItem] }).roots, [])
+  snapshot = board.refresh({ now: t0 + 20_000, agents, botItems: [{ ...inProgressItem, number: 228, title: '后续 Item' }] })
+  assert.equal(snapshot.roots[0].children[0].waitNote, '等待中 Item #228')
 })
 
 test('waiting items mark done sessions waiting_external, prefer needs_you and synthesize missing chats', () => {
@@ -1340,7 +1248,7 @@ test('live collector treats open in_progress items as hot and resolves them with
   devItems = []
   const resolved = await collector.collect()
   assert.equal(itemCalls['开发工程师'], 2)
-  assert.ok(!resolved.sessions.some((entry) => entry.orcaSessionId === 'chat-task-dev'))
+  assert.equal(resolved.sessions.find((entry) => entry.orcaSessionId === 'chat-task-dev')?.status, 'done')
 })
 
 test('collector reports session activityAt as max of agent updatedAt and chat lastActivityAt', () => {
@@ -1384,160 +1292,57 @@ test('collector reports session activityAt as max of agent updatedAt and chat la
   assert.equal(direct.activityAt, 1797937319999)
 })
 
-test('done observations are emitted only for tracked hidden sessions and never as active sessions', () => {
-  const chats = CHATS.map((entry) => entry.chat.id === 'chat-task-dev'
-    ? { ...entry, chat: { ...entry.chat, lastActivityAt: 1797937319573 } }
-    : entry)
+test('finished sessions are reported inside the 7-day window and dropped beyond it', () => {
+  const now = Date.parse('2026-12-22T05:00:00Z')
+  const week = 7 * 24 * 60 * 60 * 1000
+  const chat = (id: string, patch: Record<string, unknown>) => ({
+    botName: '开发工程师', chat: { id, title: `聊天 ${id}`, home: false, closed: true, lastAsked: '问题', lastSaid: '回答', ...patch },
+  })
+  const done = (orcaSessionId: string, updatedAt: number) => agent({
+    orcaSessionId, state: 'done', worktreeId: 'folder:direct', workspace: 'direct-ws', title: orcaSessionId, updatedAt,
+  })
   const observation = buildObservation({
-    now: 2_000_000,
+    now,
     bots: [BOT_DEV],
-    chats,
+    chats: [
+      ...CHATS,
+      chat('asleep-chat', { lastActivityAt: now - 1_000 }),
+      chat('old-chat', { lastActivityAt: now - week - 1 }),
+      chat('old-chat-with-item', { lastActivityAt: now - 3 * week }),
+      chat('never-used', { lastActivityAt: now - 1_000, lastAsked: null, lastSaid: null }),
+      chat('bot-group-member-9', { lastActivityAt: now - 1_000 }),
+      chat('assignee-ctx_done', { lastActivityAt: now - 1_000 }),
+      // The chat list knows about a message the agent list has not caught up with.
+      chat('fresh-in-chat', { lastActivityAt: now - 1_000 }),
+    ],
     agents: [
-      agent({
-        orcaSessionId: 'chat-task-dev', state: 'done', worktreeId: 'folder:bot-dev',
-        title: '开发工程师', updatedAt: 1797937319000,
-      }),
-      agent({
-        orcaSessionId: 'untracked-done', state: 'done', worktreeId: 'folder:bot-dev',
-        title: '开发工程师', updatedAt: 1797937319999,
-      }),
-      agent({
-        orcaSessionId: 'sess-direct-active', state: 'working', worktreeId: 'folder:direct',
-        workspace: 'direct-ws', title: '直接会话', updatedAt: 1797937319999,
-      }),
+      done('edge', now - week), done('old', now - week - 1), done('fresh-in-chat', now - 2 * week),
+      done('assignee-ctx_done', now - 1_000), agent({ orcaSessionId: 'elsewhere', state: 'done', updatedAt: now, hostId: 'other-host' }),
     ],
     worktrees: WORKTREES,
-    workers: [],
-    hiddenSessionIds: ['chat-task-dev'],
-  })
-
-  // Only the tracked hidden done session is emitted, as hidden metadata (never active).
-  assert.deepEqual(observation.sessions.map((session) => session.orcaSessionId), ['sess-direct-active'])
-  assert.ok(!observation.sessions.some((session) => session.orcaSessionId === 'chat-task-dev'))
-  assert.ok(!observation.sessions.some((session) => session.orcaSessionId === 'untracked-done'))
-  assert.equal(observation.hiddenSessions?.length, 1)
-  const hidden = observation.hiddenSessions?.[0]
-  assert.ok(hidden)
-  assert.equal(hidden.orcaSessionId, 'chat-task-dev')
-  assert.equal(hidden.activityAt, 1797937319573)
-  assert.equal(hidden.agent, 'pi')
-  assert.equal(hidden.name, '修复登录问题')
-  assert.equal(hidden.botName, '开发工程师')
-  assert.equal(hidden.chatId, 'chat-task-dev')
-  assert.ok(!observation.hiddenSessions?.some((entry) => entry.orcaSessionId === 'untracked-done'))
-})
-
-test('hidden done metadata includes model info, missing agents fall back to chat activity, open items stay active', () => {
-  const chats = CHATS.map((entry) => entry.chat.id === 'chat-task-dev'
-    ? { ...entry, chat: { ...entry.chat, lastActivityAt: 1797937319573 } }
-    : entry)
-  const doneAgent = agent({
-    orcaSessionId: 'chat-task-dev', state: 'done', worktreeId: 'folder:bot-dev',
-    title: '开发工程师', updatedAt: 1797937319000,
-  })
-
-  // Provider/model from session DB is carried on the hidden observation.
-  const withModel = buildObservation({
-    now: 2_000_000,
-    bots: [BOT_DEV],
-    chats,
-    agents: [doneAgent],
-    worktrees: WORKTREES,
-    workers: [],
-    sessionModels: { 'chat-task-dev': { provider: 'pi', model: 'deepseek-v4', createdAt: 123 } },
-    hiddenSessionIds: ['chat-task-dev', 'missing-no-chat'],
-  })
-  assert.equal(withModel.hiddenSessions?.length, 1)
-  assert.equal(withModel.hiddenSessions?.[0].agent, 'pi')
-  assert.equal(withModel.hiddenSessions?.[0].model, 'deepseek-v4')
-  assert.equal(withModel.hiddenSessions?.[0].activityAt, 1797937319573)
-
-  // Missing agent entry: best-effort chat lastActivityAt, no crash, unknown chats skipped.
-  const missingAgent = buildObservation({
-    now: 2_000_000,
-    bots: [BOT_DEV],
-    chats,
-    agents: [],
-    worktrees: WORKTREES,
-    workers: [],
-    hiddenSessionIds: ['chat-task-dev', 'missing-no-chat'],
-  })
-  assert.equal(missingAgent.hiddenSessions?.length, 1)
-  assert.equal(missingAgent.hiddenSessions?.[0].orcaSessionId, 'chat-task-dev')
-  assert.equal(missingAgent.hiddenSessions?.[0].activityAt, 1797937319573)
-  assert.equal(missingAgent.hiddenSessions?.[0].name, '修复登录问题')
-  assert.equal(missingAgent.sessions.length, 0)
-
-  // A hidden session with an open waiting/in_progress item keeps normal active semantics.
-  const withOpenItem = buildObservation({
-    now: 2_000_000,
-    bots: [BOT_DEV],
-    chats,
-    agents: [doneAgent],
-    worktrees: WORKTREES,
-    workers: [],
+    workers: [finishedWorker({ dispatchId: 'ctx_done' })],
     botItems: [{
-      status: 'waiting', botId: 'bot-dev', botName: '开发工程师', number: 222,
-      title: '等待中', chatId: 'chat-task-dev', chatTitle: '修复登录问题',
-      updatedAt: 1797937319573, waitText: '等租约', waitAt: 1797937319573,
+      status: 'waiting', botId: 'bot-dev', botName: '开发工程师', number: 5, title: '等外部', chatId: 'old-chat-with-item',
+      chatTitle: null, updatedAt: null, waitText: '等租约', waitAt: null,
     }],
-    hiddenSessionIds: ['chat-task-dev'],
   })
-  assert.equal(withOpenItem.hiddenSessions?.length, 0)
-  const openSession = withOpenItem.sessions.find((session) => session.orcaSessionId === 'chat-task-dev')
-  assert.ok(openSession)
-  assert.equal(openSession.status, 'waiting_external')
+  assert.deepEqual(observation.sessions.map((item) => [item.orcaSessionId, item.status]).sort(), [
+    ['asleep-chat', 'done'], ['edge', 'done'], ['fresh-in-chat', 'done'], ['old-chat-with-item', 'waiting_external'],
+  ])
+  const asleep = observation.sessions.find((item) => item.orcaSessionId === 'asleep-chat')
+  assert.equal(asleep?.name, '聊天 asleep-chat')
+  assert.equal(asleep?.botName, '开发工程师')
+  assert.equal(asleep?.activityAt, now - 1_000)
 })
 
-test('live collector loads chats/models for hidden done sessions and reports chat activity', async () => {
-  const chats = CHATS.map((entry) => entry.chat.id === 'chat-task-dev'
-    ? { ...entry, chat: { ...entry.chat, lastActivityAt: 1797937319573 } }
-    : entry)
-  const botChatCalls: string[] = []
-  const modelCalls: string[][] = []
-  const fakeCli = {
-    async run(command: string, params?: any) {
-      switch (command) {
-        case 'botList': return { bots: [BOT_DEV] }
-        case 'worktreePs': return { worktrees: WORKTREES }
-        case 'agentList': return {
-          agents: [agent({
-            orcaSessionId: 'chat-task-dev', state: 'done', worktreeId: 'folder:bot-dev',
-            title: '开发工程师', updatedAt: 1797937319000,
-          })],
-        }
-        case 'workerList': return { workers: [], nextCursor: null }
-        case 'botChats':
-          botChatCalls.push(String(params?.name))
-          return { chats: params?.name === '开发工程师' ? chats.filter((entry) => entry.botName === '开发工程师').map((entry) => entry.chat) : [] }
-        case 'botItems': return { items: [] }
-        default: return {}
-      }
-    },
-    async openBotChat() { return { opened: true } },
-    async activateWorktree() { return { ok: true } },
-  }
-  const fakeReader = {
-    async get(ids: string[]) {
-      modelCalls.push(ids.slice().sort())
-      return { 'chat-task-dev': { provider: 'pi', model: 'deepseek-v4', createdAt: 123 } }
-    },
-  }
-  const collector = createLiveCollector({
-    cli: fakeCli as any,
-    sessionModelReader: fakeReader,
-    now: () => 2_000_000,
-    log: () => {},
-  })
-  const observation = await collector.collect({}, [], ['chat-task-dev'])
-  assert.ok(botChatCalls.includes('开发工程师'))
-  assert.ok(modelCalls.some((ids) => ids.includes('chat-task-dev')))
-  assert.equal(observation.sessions.length, 0)
-  assert.equal(observation.hiddenSessions?.length, 1)
-  const hidden = observation.hiddenSessions?.[0]
-  assert.ok(hidden)
-  assert.equal(hidden.orcaSessionId, 'chat-task-dev')
-  assert.equal(hidden.activityAt, 1797937319573)
-  assert.equal(hidden.agent, 'pi')
-  assert.equal(hidden.model, 'deepseek-v4')
+test('a live session starts when Orca says its current state began, if both lists agree on the state', () => {
+  const at = Date.parse('2026-12-22T05:00:00Z')
+  const startOf = (state: string, listed: string) => buildObservation({
+    now: at + 60_000, bots: [BOT_DEV], chats: CHATS, workers: [],
+    agents: [agent({ orcaSessionId: 'chat-task-dev', state, updatedAt: at + 50_000 })],
+    worktrees: [{ ...WORKTREES[0], agents: [{ orcaSessionId: 'chat-task-dev', state: listed, stateStartedAt: at }] }],
+  }).sessions[0].startedAt
+  assert.equal(startOf('working', 'working'), at)
+  assert.equal(startOf('working', 'done'), null)
+  assert.equal(startOf('done', 'done'), null)
 })

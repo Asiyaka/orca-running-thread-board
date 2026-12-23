@@ -34,7 +34,13 @@ test('worker registers board handlers and answers get/view/dismiss through them'
       sessions: [observedSession('sess-1', { chatId: 'sess-1', botName: '开发工程师' })],
       workers: [observedWorker('w1', { startedAt: now - 3000, creatorSessionId: 'sess-1' })],
     }),
-    makeObservation({ bots: [observedBot()], sessions: [], workers: [] }),
+    makeObservation({
+      bots: [observedBot()],
+      sessions: [observedSession('sess-1', { status: 'done', activityAt: now })],
+      workers: [observedWorker('w1', {
+        status: 'done', startedAt: now - 3000, finishedAt: now, creatorSessionId: 'sess-1',
+      })],
+    }),
   ]
   let collectCalls = 0
   const collector = {
@@ -81,7 +87,7 @@ test('worker registers board handlers and answers get/view/dismiss through them'
   assert.equal(hiddenActive.ok, true)
   assert.ok((hiddenActive.message ?? '').includes('已从看板隐藏'))
   assert.equal(hiddenActive.snapshot?.roots[0].children[0].children.length, 0)
-  assert.ok(storageData['board.state.v1'].dismissed['worker:w1'])
+  assert.ok(storageData['board.dismissed.v1'].closed.worker.w1)
 
   now += 5_000
   const finished = await get()
@@ -91,8 +97,8 @@ test('worker registers board handlers and answers get/view/dismiss through them'
   const hidden = await dismiss({ id: 'session:sess-1' })
   assert.equal(hidden.ok, true)
   assert.deepEqual(hidden.snapshot?.roots, [])
-  assert.ok(storageData['board.state.v1'].dismissed['session:sess-1'])
-  assert.ok(storageData['board.state.v1'].dismissed['worker:w1'])
+  assert.ok(storageData['board.dismissed.v1'].closed.session['sess-1'])
+  assert.ok(storageData['board.dismissed.v1'].closed.worker.w1)
 
   const bad = await view({ id: 'session:nope' })
   assert.equal(bad.ok, false)
@@ -101,6 +107,8 @@ test('worker registers board handlers and answers get/view/dismiss through them'
   const missingItem = await openItem({ id: 'session:sess-1' })
   assert.equal(missingItem.ok, false)
   assert.ok((missingItem.error ?? '').includes('没有可跳转'))
+
+  assert.equal(storageData['board.state.v1'], undefined)
 
   deactivate()
 })

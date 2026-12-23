@@ -130,9 +130,11 @@ const READS: { [K in ReadCommand]: (params: Record<string, unknown>) => string[]
     return ['bot', 'item', 'list', '--bot', params.name, '--status', 'needs_you,waiting,in_progress', '--limit', '100', ...safeCursor(params.cursor)]
   },
   agentList: () => ['agent', 'list'],
-  worktreePs: () => ['worktree', 'ps', '--limit', '300'],
+  worktreePs: () => ['worktree', 'ps', '--limit', '1000'],
   workerList: (params) => [
-    'orchestration', 'worker-list', '--limit', '100', '--full', ...safeCursor(params.cursor),
+    'orchestration', 'worker-list', '--limit', '100', '--full',
+    ...(params.terminalState === 'active' ? ['--terminal-state', 'active'] : []),
+    ...safeCursor(params.cursor),
   ],
   dispatchShow: (params) => {
     if (!isSafeToken(params.taskId)) throw new OrcaCliError('invalid_params', 'unsafe task id')

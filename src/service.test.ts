@@ -1,37 +1,27 @@
 // Service/handler tests with fake storage, collector, opener and host.
 import { assert, test } from 'orca/testing'
 import { createBoardService } from './service.ts'
-import {
-  MAX_STORAGE_VALUE_BYTES,
-  STORAGE_KEY,
-  createEmptyState,
-  dismissNode,
-  loadState,
-  reconcile,
-  storageValueBytes,
-} from './board.ts'
 import type { Observation } from './collector.ts'
-import { buildOversizedBoardState, makeObservation, observedBot, observedSession, observedWorker } from './fixtures.ts'
+import { DISMISSALS_KEY, LEGACY_STATE_KEY, parseDismissals, type Dismissals } from './dismissals.ts'
+import {
+  BOT_DEV, WORKTREES, agent, dispatch, finishedWorker, legacyState, makeObservation, observedBot, observedSession,
+  observedWorker,
+} from './fixtures.ts'
+import { WORKER_CACHE_KEY } from './worker-history.ts'
 
-type ScriptItem = Observation | Error | ((hints?: unknown) => Observation | Promise<Observation>)
+type ScriptItem = Observation | Error | (() => Observation | Promise<Observation>)
 
 function scriptedCollector(script: ScriptItem[]) {
   let calls = 0
   let index = 0
-  let trackedIds: unknown = null
-  let hiddenIds: unknown = null
   return {
     calls: () => calls,
-    trackedSessionIds: () => trackedIds,
-    hiddenSessionIds: () => hiddenIds,
-    async collect(hints?: unknown, trackedSessionIds?: unknown, hiddenSessionIds?: unknown): Promise<Observation> {
+    async collect(): Promise<Observation> {
       calls += 1
-      trackedIds = trackedSessionIds
-      hiddenIds = hiddenSessionIds
       const item = script[Math.min(index, script.length - 1)]
       index += 1
       if (item instanceof Error) throw item
-      if (typeof item === 'function') return await item(hints)
+      if (typeof item === 'function') return await item()
       return item
     },
   }
@@ -40,19 +30,20 @@ function scriptedCollector(script: ScriptItem[]) {
 function fakeStorage(initial: Record<string, any> = {}) {
   const data: Record<string, any> = { ...initial }
   let getFailure = false
-  let setFailure = false
+  let setFailure: string | true | false = false
   let writes = 0
   return {
     data,
     writes: () => writes,
     failGet(value = true) { getFailure = value },
-    failSet(value = true) { setFailure = value },
+    /** Fails every write, or only those to one key. */
+    failSet(value: string | boolean = true) { setFailure = value },
     async get(key: string): Promise<any> {
       if (getFailure) throw new Error('storage read boom')
       return data[key] ?? null
     },
     async set(key: string, value: any): Promise<void> {
-      if (setFailure) throw new Error('storage write boom')
+      if (setFailure === true || setFailure === key) throw new Error('storage write boom')
       writes += 1
       data[key] = JSON.parse(JSON.stringify(value))
     },
@@ -112,10 +103,19 @@ function fakeOrca(storage: ReturnType<typeof fakeStorage>, host?: ReturnType<typ
   }
 }
 
+const closedIn = (storage: ReturnType<typeof fakeStorage>): Dismissals =>
+  parseDismissals(storage.data[DISMISSALS_KEY])?.entries ?? {}
+
 const activeObs = (now: number) => makeObservation({
   bots: [observedBot()],
   sessions: [observedSession('sess-1', { chatId: 'chat-sess-1', botId: 'bot-dev', botName: '开发工程师' })],
   workers: [observedWorker('w1', { startedAt: now - 5_000, creatorSessionId: 'sess-1' })],
+})
+
+const doneObs = (now: number) => makeObservation({
+  bots: [observedBot()],
+  sessions: [observedSession('sess-1', { chatId: 'chat-sess-1', status: 'done', activityAt: now })],
+  workers: [observedWorker('w1', { status: 'done', startedAt: now - 15_000, finishedAt: now })],
 })
 
 test('board.get returns a snapshot, caches with TTL and dedupes concurrent refreshes', async () => {
@@ -138,8 +138,8 @@ test('board.get returns a snapshot, caches with TTL and dedupes concurrent refre
   assert.equal(first.snapshot.roots.length, 1)
   assert.equal(first.snapshot.roots[0].id, 'bot:bot-dev')
   assert.equal(collector.calls(), 1)
-  // First material change persisted.
-  assert.ok(storage.data[STORAGE_KEY])
+  // Tasks are Orca's to remember; with nothing closed there is nothing to save.
+  assert.equal(storage.writes(), 0)
 
   // Within TTL: served from the last good snapshot without calling the collector again.
   now += 500
@@ -182,7 +182,7 @@ test('board.get keeps last good snapshot on collector error and never blanks the
   const collector = scriptedCollector([
     activeObs(now),
     new Error('orca cli down'),
-    makeObservation({ bots: [observedBot()], sessions: [], workers: [] }),
+    doneObs(now),
   ])
   const service = createBoardService({
     orca,
@@ -207,7 +207,7 @@ test('board.get keeps last good snapshot on collector error and never blanks the
   assert.ok((failed.warnings ?? []).some((text) => text.includes('刷新失败')))
   assert.ok(logs.some((line) => line.includes('刷新看板数据失败')))
 
-  // A later successful collection keeps tracked finished nodes rather than wiping them.
+  // The next successful collection takes over again.
   now += 2_000
   const recovered = await service.get()
   assert.equal(recovered.ok, true)
@@ -232,94 +232,82 @@ test('an initial collection failure returns ok:false with an empty snapshot and 
   assert.ok((result.error ?? '').includes('no orca'))
 })
 
-test('storage read and write failures are logged and do not crash the board', async () => {
-  const now = 4_000_000
-  const storage = fakeStorage()
-  storage.failGet(true)
-  storage.failSet(true)
-  const logs: string[] = []
-  const service = createBoardService({
-    orca: fakeOrca(storage),
-    collector: scriptedCollector([activeObs(now)]),
-    opener: fakeOpener(),
-    now: () => now,
-    ttlMs: 0,
-    log: (message) => logs.push(message),
-  })
-  const result = await service.get()
-  assert.equal(result.ok, true)
-  assert.equal(result.snapshot.roots.length, 1)
-  assert.ok(logs.some((line) => line.includes('读取看板状态失败')))
-  assert.ok(logs.some((line) => line.includes('保存看板状态失败')))
-
-  // Memory copy still works for later transitions and dismissals.
-  const later = await service.get()
-  assert.equal(later.ok, true)
-  assert.ok(storage.data[STORAGE_KEY] === undefined)
+const serviceOn = (
+  storage: ReturnType<typeof fakeStorage>,
+  observation: ScriptItem | ScriptItem[],
+  now: number | (() => number),
+  logs: string[] = [],
+) => createBoardService({
+  orca: fakeOrca(storage),
+  collector: scriptedCollector(Array.isArray(observation) ? observation : [observation]),
+  opener: fakeOpener(),
+  now: typeof now === 'function' ? now : () => now,
+  ttlMs: 0,
+  log: (message) => logs.push(message),
 })
 
-test('persistence survives service restarts; dismissals are persisted', async () => {
-  let now = 5_000_000
+test('unreadable closing records never get overwritten and are merged once readable', async () => {
+  const now = 4_000_000
+  const storage = fakeStorage()
+  await serviceOn(storage, activeObs(now), now).dismiss({ id: 'worker:w1' })
+  const saved = JSON.stringify(storage.data)
+
+  storage.failGet(true)
+  const logs: string[] = []
+  const service = serviceOn(storage, activeObs(now), now + 1_000, logs)
+  const result = await service.get()
+  assert.equal(result.ok, true)
+  assert.ok(result.warnings?.some((text) => text.includes('关闭记录读取失败')))
+  assert.equal(logs.filter((line) => line.includes('读取关闭记录失败')).length, 1)
+  // Closing still works in memory, but must not replace records that could not be read.
+  assert.deepEqual((await service.dismiss({ id: 'session:sess-1' })).snapshot?.roots, [])
+  assert.equal(JSON.stringify(storage.data), saved)
+
+  storage.failGet(false)
+  const recovered = await service.get()
+  assert.equal(recovered.warnings, undefined)
+  assert.deepEqual(recovered.snapshot.roots, [])
+  assert.deepEqual(Object.keys(closedIn(storage)).sort(), ['session:sess-1', 'worker:w1'])
+})
+
+test('a failed save keeps the closing in memory, warns, and is retried by the next refresh', async () => {
+  const now = 4_500_000
   const storage = fakeStorage()
   const logs: string[] = []
-  const serviceA = createBoardService({
-    orca: fakeOrca(storage),
-    collector: scriptedCollector([
-      activeObs(now),
-      makeObservation({ bots: [observedBot()], sessions: [], workers: [] }),
-    ]),
-    opener: fakeOpener(),
-    now: () => now,
-    ttlMs: 0,
-    log: (message) => logs.push(message),
-  })
-  assert.equal((await serviceA.get()).ok, true)
-  now += 10_000
-  const finished = await serviceA.get()
-  assert.equal(finished.ok, true)
-  assert.equal(finished.snapshot.roots[0].status, 'done')
-  const persisted = storage.data[STORAGE_KEY]
-  assert.ok(persisted)
-  assert.equal(persisted.nodes['worker:w1'].status, 'done')
-  assert.equal(persisted.nodes['worker:w1'].durationSec, 15)
-
-  // Service B starts from storage and sees the tracked finished nodes even though the live
-  // collector reports no active work (no backfill, just persistence).
-  const serviceB = createBoardService({
-    orca: fakeOrca(storage),
-    collector: scriptedCollector([makeObservation({ bots: [observedBot()], sessions: [], workers: [] })]),
-    opener: fakeOpener(),
-    now: () => now + 20_000,
-    ttlMs: 0,
-    log: (message) => logs.push(message),
-  })
-  const restored = await serviceB.get()
-  assert.equal(restored.ok, true)
-  assert.equal(restored.snapshot.roots.length, 1)
-  const root = restored.snapshot.roots[0]
-  assert.equal(root.status, 'done')
-  const session = root.children[0]
-  assert.equal(session.id, 'session:sess-1')
-  assert.equal(session.children[0].id, 'worker:w1')
-  assert.equal(session.children[0].durationSec, 15)
-
-  const hidden = await serviceB.dismiss({ id: 'session:sess-1' })
+  const service = serviceOn(storage, activeObs(now), now, logs)
+  await service.get()
+  storage.failSet(true)
+  const hidden = await service.dismiss({ id: 'session:sess-1' })
   assert.equal(hidden.ok, true)
   assert.deepEqual(hidden.snapshot?.roots, [])
-  assert.ok(storage.data[STORAGE_KEY].dismissed['session:sess-1'])
+  assert.ok(hidden.warnings?.some((text) => text.includes('关闭记录保存失败')))
+  assert.ok(logs.some((line) => line.includes('保存关闭记录失败')))
 
-  // Service C restarts again: dismissal persisted, nothing reappears.
-  const serviceC = createBoardService({
-    orca: fakeOrca(storage),
-    collector: scriptedCollector([makeObservation({ bots: [observedBot()], sessions: [], workers: [] })]),
-    opener: fakeOpener(),
-    now: () => now + 30_000,
-    ttlMs: 0,
-    log: (message) => logs.push(message),
-  })
-  const afterRestart = await serviceC.get()
-  assert.equal(afterRestart.ok, true)
-  assert.deepEqual(afterRestart.snapshot.roots, [])
+  storage.failSet(false)
+  assert.deepEqual((await service.get()).snapshot.roots, [])
+  assert.deepEqual(Object.keys(closedIn(storage)).sort(), ['session:sess-1', 'worker:w1'])
+  const writes = storage.writes()
+  // Saved: an unchanged refresh writes nothing.
+  assert.equal((await service.get()).warnings, undefined)
+  assert.equal(storage.writes(), writes)
+})
+
+test('an empty store rebuilds finished tasks after a restart; closings persist', async () => {
+  const now = 5_000_000
+  const storage = fakeStorage()
+  const first = await serviceOn(storage, doneObs(now), now).get()
+  const session = first.snapshot.roots[0].children[0]
+  assert.equal(session.id, 'session:sess-1')
+  assert.equal(session.children[0].durationSec, 15)
+  assert.deepEqual(storage.data, {})
+
+  // Nothing was stored, yet a new process shows the same board, and can act on it right away.
+  const restarted = serviceOn(storage, doneObs(now), now + 20_000)
+  assert.deepEqual((await restarted.get()).snapshot.roots, first.snapshot.roots)
+  const hidden = await serviceOn(storage, doneObs(now), now + 21_000).dismiss({ id: 'session:sess-1' })
+  assert.equal(hidden.ok, true)
+  assert.deepEqual(hidden.snapshot?.roots, [])
+  assert.deepEqual((await serviceOn(storage, doneObs(now), now + 30_000).get()).snapshot.roots, [])
 })
 
 test('board.view opens bots, bot sessions, direct sessions and workers; failures return useful errors', async () => {
@@ -504,273 +492,162 @@ test('board.view falls back to workspace and returns errors instead of throwing'
 test('board.dismiss allows active nodes, hides immediately and stays hidden across polls and restarts', async () => {
   const now = 8_000_000
   const storage = fakeStorage()
-  const observation = activeObs(now)
-  const service = createBoardService({
-    orca: fakeOrca(storage),
-    collector: scriptedCollector([observation, observation]),
-    opener: fakeOpener(),
-    now: () => now,
-    ttlMs: 0,
-    log: () => {},
-  })
+  const service = serviceOn(storage, activeObs(now), now)
   await service.get()
-  const writesBefore = storage.writes()
-
-  // Active worker can be dismissed; the node disappears from the returned snapshot.
   const hiddenActive = await service.dismiss({ id: 'worker:w1' })
   assert.equal(hiddenActive.ok, true)
   assert.equal(hiddenActive.message, '已从看板隐藏（不影响 Orca 真实任务）')
-  assert.ok(storage.writes() > writesBefore)
-  assert.equal(hiddenActive.snapshot?.roots.length, 1)
   assert.equal(hiddenActive.snapshot?.roots[0].children[0].children.length, 0)
-  const persisted = storage.data[STORAGE_KEY]
-  assert.ok(persisted.dismissed['worker:w1'])
-  assert.ok(persisted.nodes['worker:w1'])
+  assert.deepEqual(closedIn(storage), { 'worker:w1': { at: now, status: 'working' } })
 
-  // Repeated identical active refresh must not revive the still-running hidden worker.
-  const again = await service.get()
-  assert.equal(again.ok, true)
-  assert.equal(again.snapshot.roots[0].children[0].children.length, 0)
+  assert.equal((await service.get()).snapshot.roots[0].children[0].children.length, 0)
   assert.equal((await service.dismiss({ id: 'worker:nope' })).ok, false)
   assert.equal((await service.dismiss({ nope: true })).ok, false)
 
-  // Restart from persisted state with the same active observation: still hidden.
-  const serviceB = createBoardService({
-    orca: fakeOrca(storage),
-    collector: scriptedCollector([observation]),
-    opener: fakeOpener(),
-    now: () => now + 2_000,
-    ttlMs: 0,
-    log: () => {},
-  })
-  const restored = await serviceB.get()
-  assert.equal(restored.ok, true)
-  assert.equal(restored.snapshot.roots.length, 1)
-  assert.equal(restored.snapshot.roots[0].children[0].children.length, 0)
-  assert.ok(storage.data[STORAGE_KEY].dismissed['worker:w1'])
-
-  // Dismissing an active session hides its whole visible subtree immediately.
-  const hiddenSession = await serviceB.dismiss({ id: 'session:sess-1' })
-  assert.equal(hiddenSession.ok, true)
-  assert.deepEqual(hiddenSession.snapshot?.roots, [])
-  assert.ok(storage.data[STORAGE_KEY].dismissed['session:sess-1'])
-  assert.ok(storage.data[STORAGE_KEY].dismissed['worker:w1'])
-  assert.ok(storage.data[STORAGE_KEY].nodes['session:sess-1'])
+  const restored = serviceOn(storage, activeObs(now), now + 2_000)
+  assert.equal((await restored.get()).snapshot.roots[0].children[0].children.length, 0)
+  assert.deepEqual((await restored.dismiss({ id: 'session:sess-1' })).snapshot?.roots, [])
+  assert.deepEqual(Object.keys(closedIn(storage)).sort(), ['session:sess-1', 'worker:w1'])
 })
 
-test('board.get passes tracked session ids and backfills finished-session createdAt from the DB map', async () => {
-  const now = 11_000_000
-  let legacyState = reconcile(createEmptyState(0), makeObservation({
-    sessions: [observedSession('sess-old')],
-    workers: [],
-  }), now - 10_000).state
-  legacyState = reconcile(legacyState, makeObservation({
-    bots: [observedBot()], sessions: [], workers: [],
-  }), now - 5_000).state
-  const legacy = JSON.parse(JSON.stringify(legacyState))
-  for (const node of Object.values(legacy.nodes)) delete node.createdAt
-  assert.equal(legacy.nodes['session:sess-old'].status, 'done')
+test('upgrading keeps closed tasks closed, leaves the old state untouched and can be repeated', async () => {
+  const now = 20_000_000
+  const old = legacyState({
+    'session:sess-1': { kind: 'session', status: 'done', finishedAt: now - 60_000 },
+    'worker:w1': { kind: 'worker', status: 'done', parentId: 'session:sess-1' },
+  }, { 'session:sess-1': { at: now - 50_000, status: 'done' } }, now - 40_000)
+  const storage = fakeStorage({ [LEGACY_STATE_KEY]: old })
+  const before = JSON.stringify(old)
+  const observation = doneObs(now - 60_000)
+  assert.deepEqual((await serviceOn(storage, observation, now).get()).snapshot.roots, [])
+  assert.deepEqual(Object.keys(closedIn(storage)).sort(), ['session:sess-1', 'worker:w1'])
+  assert.equal(JSON.stringify(storage.data[LEGACY_STATE_KEY]), before)
+  const writes = storage.writes()
+  assert.deepEqual((await serviceOn(storage, observation, now + 1_000).get()).snapshot.roots, [])
+  assert.equal(storage.writes(), writes)
 
-  const storage = fakeStorage({ [STORAGE_KEY]: legacy })
-  const collector = scriptedCollector([
-    makeObservation({
-      bots: [observedBot()],
-      sessions: [],
-      workers: [],
-      sessionCreatedAt: { 'sess-old': now - 50_000 },
-    }),
-  ])
-  const service = createBoardService({
-    orca: fakeOrca(storage),
-    collector,
-    opener: fakeOpener(),
-    now: () => now,
-    ttlMs: 0,
-    log: () => {},
-  })
-  const result = await service.get()
-  assert.equal(result.ok, true)
-  assert.deepEqual(collector.trackedSessionIds(), ['sess-old'])
-  const root = result.snapshot.roots.find((node) => node.id === 'bot:bot-dev')
-  assert.ok(root)
-  const session = root.children.find((child) => child.id === 'session:sess-old')
-  assert.ok(session)
-  assert.equal(session.status, 'done')
-  assert.equal(session.createdAt, now - 50_000)
-  assert.equal(storage.data[STORAGE_KEY].nodes['session:sess-old'].createdAt, now - 50_000)
-})
-
-test('board.get passes effectively dismissed session ids (own or dismissed ancestor) to collector', async () => {
-  const now = 12_000_000
-  const storage = fakeStorage()
-  const active = activeObs(now)
-  const finished = makeObservation({ bots: [observedBot()], sessions: [], workers: [] })
-  const collector = scriptedCollector([active, finished, finished])
-  const service = createBoardService({
-    orca: fakeOrca(storage),
-    collector,
-    opener: fakeOpener(),
-    now: () => now,
-    ttlMs: 0,
-    log: () => {},
-  })
-  await service.get()
-  assert.deepEqual(collector.hiddenSessionIds(), [])
-
-  // Own dismissal of a finished session passes its id as hidden.
-  const dismissed = await service.dismiss({ id: 'session:sess-1' })
-  assert.equal(dismissed.ok, true)
-  await service.get()
-  assert.deepEqual(collector.trackedSessionIds(), ['sess-1'])
-  assert.deepEqual(collector.hiddenSessionIds(), ['sess-1'])
-
-  // A session hidden only by a dismissed Bot-root ancestor is also passed (legacy state shape).
-  let rootDismissed = dismissNode(reconcile(createEmptyState(0), active, now).state, 'bot:bot-dev', now + 1_000).state
-  const legacy = JSON.parse(JSON.stringify(rootDismissed))
-  delete legacy.dismissed['session:sess-1']
-  delete legacy.dismissed['worker:w1']
-  rootDismissed = legacy
-  const ancestorStorage = fakeStorage({ [STORAGE_KEY]: rootDismissed })
-  const ancestorCollector = scriptedCollector([finished])
-  const ancestorService = createBoardService({
-    orca: fakeOrca(ancestorStorage),
-    collector: ancestorCollector,
-    opener: fakeOpener(),
-    now: () => now + 2_000,
-    ttlMs: 0,
-    log: () => {},
-  })
-  await ancestorService.get()
-  assert.deepEqual(ancestorCollector.hiddenSessionIds(), ['sess-1'])
-})
-
-test('legacy verbose state gets one compact save on refresh even when reconcile changes nothing', async () => {
-  const now = 13_000_000
-  const active = activeObs(now)
-  const verbose = JSON.parse(JSON.stringify(reconcile(createEmptyState(0), active, now).state))
-  const storage = fakeStorage({ [STORAGE_KEY]: verbose })
-  const collector = scriptedCollector([active, active])
-  const service = createBoardService({
-    orca: fakeOrca(storage),
-    collector,
-    opener: fakeOpener(),
-    now: () => now,
-    ttlMs: 0,
-    log: () => {},
-  })
-  const first = await service.get()
-  assert.equal(first.ok, true)
-  assert.equal(collector.calls(), 1)
-  assert.equal(storage.writes(), 1)
-  const saved = storage.data[STORAGE_KEY]
-  assert.ok(saved)
-  assert.ok(storageValueBytes(saved) < storageValueBytes(verbose))
-  assert.ok(loadState(saved, now).nodes['session:sess-1'])
-
-  // Needs-save flag cleared after compact success: identical refresh does not rewrite.
-  const second = await service.get()
-  assert.equal(second.ok, true)
-  assert.equal(storage.writes(), 1)
-})
-
-test('failed save sets a retry flag so the next unchanged refresh persists and clears it', async () => {
-  const now = 13_500_000
-  const active = activeObs(now)
-  const storage = fakeStorage()
-  storage.failSet(true)
-  const logs: string[] = []
-  const collector = scriptedCollector([active, active, active])
-  const service = createBoardService({
-    orca: fakeOrca(storage),
-    collector,
-    opener: fakeOpener(),
-    now: () => now,
-    ttlMs: 0,
-    log: (message) => logs.push(message),
-  })
-  const first = await service.get()
-  assert.equal(first.ok, true)
-  assert.equal(storage.data[STORAGE_KEY], undefined)
-  assert.ok(logs.some((line) => line.includes('保存看板状态失败')))
-
-  storage.failSet(false)
-  const second = await service.get()
-  assert.equal(second.ok, true)
-  assert.ok(storage.data[STORAGE_KEY])
-  assert.equal(storage.writes(), 1)
-  assert.ok(storageValueBytes(storage.data[STORAGE_KEY]) <= MAX_STORAGE_VALUE_BYTES)
-
-  // Retry flag is cleared once the compact save succeeds.
-  const third = await service.get()
-  assert.equal(third.ok, true)
-  assert.equal(storage.writes(), 1)
-})
-
-test('oversized legacy load is compacted and saved through a hard 262144-byte storage cap', async () => {
-  const now = 14_000_000
-  const oversized = buildOversizedBoardState(now)
-  const raw = JSON.parse(JSON.stringify(oversized))
-  assert.ok(storageValueBytes(raw) > MAX_STORAGE_VALUE_BYTES)
-  const baseStorage = fakeStorage({ [STORAGE_KEY]: raw })
-  const setBytes: number[] = []
-  const cappedStorage = {
-    ...baseStorage,
-    async get(key: string): Promise<any> {
-      return baseStorage.get(key)
-    },
-    async set(key: string, value: any): Promise<void> {
-      const bytes = storageValueBytes(value)
-      setBytes.push(bytes)
-      if (bytes > 262_144) throw new Error('value exceeds 262144 bytes')
-      return baseStorage.set(key, value)
-    },
+  // Activity after the closing brings the task back, and a restart does not re-close it.
+  const active = doneObs(now + 5_000)
+  for (const at of [now + 6_000, now + 7_000]) {
+    assert.equal((await serviceOn(storage, active, at).get()).snapshot.roots[0].children[0].id, 'session:sess-1')
   }
-  const observation = makeObservation({
-    bots: [observedBot()],
-    sessions: [
-      observedSession('active-sess', {
-        createdAt: oversized.nodes['session:active-sess'].createdAt,
-        activityAt: oversized.nodes['session:active-sess'].activityAt,
-        botId: 'bot-dev', botName: '开发工程师', chatId: 'active-sess', worktreeId: 'wt-active',
-      }),
-      observedSession('wait-sess', {
-        createdAt: oversized.nodes['session:wait-sess'].createdAt,
-        activityAt: oversized.nodes['session:wait-sess'].activityAt,
-        status: 'waiting_external', waitNote: '等待中 Item #222 · 租约',
-        waitItem: { botId: 'bot-dev', number: 222 },
-        botId: 'bot-dev', botName: '开发工程师', chatId: 'wait-sess',
-      }),
-      observedSession('hidden-active', {
-        createdAt: oversized.nodes['session:hidden-active'].createdAt,
-        activityAt: oversized.nodes['session:hidden-active'].activityAt,
-        botId: 'bot-dev', botName: '开发工程师', chatId: 'hidden-active',
-      }),
-    ],
-    workers: [observedWorker('active-w', {
-      startedAt: oversized.nodes['worker:active-w'].createdAt,
-      createdAt: oversized.nodes['worker:active-w'].createdAt,
-      creatorSessionId: 'active-sess', worktreeId: 'wt-active',
-    })],
-  })
-  const service = createBoardService({
-    orca: fakeOrca(cappedStorage),
-    collector: scriptedCollector([observation]),
-    opener: fakeOpener(),
-    now: () => now,
-    ttlMs: 0,
-    log: () => {},
-  })
-  const result = await service.get()
-  assert.equal(result.ok, true)
-  assert.ok(setBytes.length >= 1)
-  assert.ok(setBytes.every((bytes) => bytes <= MAX_STORAGE_VALUE_BYTES))
-  const saved = baseStorage.data[STORAGE_KEY]
-  assert.ok(saved)
-  assert.ok(storageValueBytes(saved) <= MAX_STORAGE_VALUE_BYTES)
-  const reloaded = loadState(saved, now)
-  for (const id of ['bot:bot-dev', 'session:active-sess', 'worker:active-w', 'session:wait-sess', 'session:hidden-active']) {
-    assert.ok(reloaded.nodes[id], `expected ${id} persisted`)
+  assert.equal(JSON.stringify(storage.data[LEGACY_STATE_KEY]), before)
+})
+
+test('the board starts with a damaged or missing legacy state', async () => {
+  for (const broken of ['bad', 7, [], { version: 1 }, { version: 1, nodes: 3, dismissed: { 'session:x': 'y', junk: 1 } }]) {
+    const storage = fakeStorage({ [LEGACY_STATE_KEY]: broken })
+    const result = await serviceOn(storage, doneObs(9_000_000), 9_000_000).get()
+    assert.equal(result.ok, true)
+    assert.equal(result.snapshot.roots.length, 1)
+    assert.deepEqual(storage.data[LEGACY_STATE_KEY], broken)
   }
-  assert.ok(reloaded.dismissed['session:hidden-active'])
-  assert.equal(reloaded.nodes['session:done-000'], undefined)
+})
+
+// ---------------------------------------------------------------------------
+// Service + live collector over a scripted Orca
+
+function fakeOrcaCli(now: number) {
+  const calls: Record<string, number> = {}
+  const session = 'chat-short'
+  return {
+    calls,
+    async run(command: string) {
+      calls[command] = (calls[command] ?? 0) + 1
+      switch (command) {
+        case 'botList': return { bots: [BOT_DEV] }
+        case 'worktreePs': return { worktrees: WORKTREES }
+        // The session ran and finished before anyone looked.
+        case 'agentList': return {
+          agents: [
+            agent({ orcaSessionId: session, state: 'done', title: '两分钟就跑完的会话', updatedAt: now - 60_000 }),
+            agent({ orcaSessionId: 'assignee-ctx_1', state: 'done', worktreeId: 'wt-dev-1', updatedAt: now - 70_000 }),
+          ],
+        }
+        case 'workerList': return { workers: [finishedWorker({ dispatchId: 'ctx_1', taskId: 'task_1' })], page: { nextCursor: null } }
+        case 'dispatchShow': return {
+          dispatch: dispatch({
+            id: 'ctx_1', task_id: 'task_1', creator_orca_session_id: session, assignee_orca_session_id: 'assignee-ctx_1',
+            created_at: now - 200_000, dispatched_at: now - 200_000, completed_at: now - 70_000,
+          }),
+        }
+        case 'taskList': return { tasks: [{ id: 'task_1', title: '派出去的任务' }] }
+        case 'botItems': return { items: [] }
+        case 'botChats': return { chats: [] }
+        default: throw new Error(`unexpected read ${command}`)
+      }
+    },
+    async openBotChat() { throw new Error('must stay read-only') },
+    async activateWorktree() { throw new Error('must stay read-only') },
+    async openBotItem() { throw new Error('must stay read-only') },
+  }
+}
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 5))
+
+test('a session and worker nobody saw running appear, and rebuild from nothing after a restart', async () => {
+  const now = Date.parse('2026-12-22T06:00:00Z')
+  for (const storage of [fakeStorage(), fakeStorage()]) {
+    const service = createBoardService({ orca: fakeOrca(storage), cli: fakeOrcaCli(now), now: () => now, ttlMs: 0, log: () => {} })
+    const { ok, snapshot, warnings } = await service.get()
+    assert.equal(ok, true)
+    assert.equal(warnings, undefined)
+    const [found] = snapshot.roots[0].children
+    assert.deepEqual([found.id, found.name, found.status], ['session:chat-short', '两分钟就跑完的会话', 'done'])
+    assert.deepEqual(found.children.map((node) => [node.id, node.name, node.status, node.durationSec]), [
+      ['worker:ctx_1', '派出去的任务', 'done', 130],
+    ])
+  }
+})
+
+test('worker cache lives in its own key, saves re-reading after a restart, and may fail or vanish', async () => {
+  const now = Date.parse('2026-12-22T06:00:00Z')
+  const open = (storage: ReturnType<typeof fakeStorage>, cli = fakeOrcaCli(now), logs: string[] = []) => ({
+    cli, logs, service: createBoardService({ orca: fakeOrca(storage), cli, now: () => now, ttlMs: 0, log: (m) => logs.push(m) }),
+  })
+  const storage = fakeStorage()
+  const first = open(storage)
+  const { roots } = (await first.service.get()).snapshot
+  await settle()
+  assert.equal(first.cli.calls.dispatchShow, 1)
+  assert.deepEqual(Object.keys(storage.data), [WORKER_CACHE_KEY])
+
+  const second = open(storage)
+  assert.deepEqual((await second.service.get()).snapshot.roots, roots)
+  assert.equal(second.cli.calls.dispatchShow, undefined)
+
+  // Damaged cache: read again from Orca.
+  storage.data[WORKER_CACHE_KEY] = { version: 1, creators: 'x', workers: { ctx_1: 'zz,,,' } }
+  assert.deepEqual((await open(storage).service.get()).snapshot.roots, roots)
+
+  // A cache that cannot be written must not get in the way of closing tasks.
+  const failing = fakeStorage()
+  failing.failSet(WORKER_CACHE_KEY)
+  const third = open(failing)
+  await third.service.get()
+  const hidden = await third.service.dismiss({ id: 'session:chat-short' })
+  await settle()
+  assert.deepEqual(hidden.snapshot?.roots, [])
+  assert.equal(hidden.warnings, undefined)
+  assert.deepEqual(Object.keys(failing.data), [DISMISSALS_KEY])
+  assert.deepEqual(Object.keys(closedIn(failing)).sort(), ['session:chat-short', 'worker:ctx_1'])
+  assert.ok(third.logs.some((line) => line.includes('归属缓存保存失败')))
+})
+
+test('with thousands of tasks, stored data stays far below the 256 KiB value limit', async () => {
+  const now = Date.parse('2026-12-22T06:00:00Z')
+  const id = (index: number) => `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`
+  const sessions = Array.from({ length: 2_000 }, (_, index) => observedSession(id(index), {
+    name: `会话 ${index} ${'很长的标题'.repeat(20)}`, status: 'done', createdAt: now - index * 1_000, activityAt: now - index * 1_000,
+  }))
+  const storage = fakeStorage()
+  const service = serviceOn(storage, makeObservation({ sessions }), now)
+  assert.equal((await service.get()).snapshot.roots[0].children.length, 2_000)
+  // None of the tasks themselves are stored.
+  assert.deepEqual(storage.data, {})
+  // Worst case: every one of them is closed.
+  await service.dismiss({ id: 'bot:bot-dev' })
+  const bytes = Buffer.byteLength(JSON.stringify(storage.data[DISMISSALS_KEY]))
+  assert.equal(Object.keys(closedIn(storage)).length, 2_001)
+  assert.ok(bytes < 128 * 1024, `${bytes} bytes`)
 })

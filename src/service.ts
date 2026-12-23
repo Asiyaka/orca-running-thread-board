@@ -1,22 +1,24 @@
-// The board service: loads/saves persisted state, refreshes from the collector with a short
-// single-flight cache, and answers board.get / board.view / board.dismiss.
+// The board service: rebuilds the board from the collector with a short single-flight cache, keeps
+// the user's closing records in storage, and answers board.get / board.view / board.dismiss.
 import {
+  buildBoard,
   buildSnapshot,
-  createEmptyState,
+  createBoardMemory,
   dismissNode,
-  fitStateToStorageBudget,
-  isEffectivelyDismissed,
-  loadState,
-  MAX_STORAGE_VALUE_BYTES,
-  reconcile,
-  serializeStateForStorage,
-  storageValueBytes,
-  STORAGE_KEY,
-  workerHints,
-  type BoardState,
+  reviewDismissals,
+  type Board,
 } from './board.ts'
+import {
+  DISMISSALS_KEY,
+  LEGACY_STATE_KEY,
+  mergeLegacyDismissals,
+  parseDismissals,
+  serializeDismissals,
+  type DismissalStore,
+} from './dismissals.ts'
 import type { Collector } from './collector.ts'
 import { createLiveCollector } from './collector.ts'
+import { WORKER_CACHE_KEY } from './worker-history.ts'
 import {
   createOrcaCliClient,
   isSafeWorktreeId,
@@ -102,12 +104,24 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
       // Logging must never break the board.
     }
   }
-  const collector = options.collector ?? createLiveCollector({ cli, now, log })
+  const collector = options.collector ?? createLiveCollector({
+    cli,
+    now,
+    log,
+    workerCache: {
+      load: () => options.orca.storage.get(WORKER_CACHE_KEY),
+      save: (value) => options.orca.storage.set(WORKER_CACHE_KEY, value),
+    },
+  })
   const opener: BoardOpener = options.opener ?? cli
 
-  let state: BoardState = createEmptyState(0)
+  // Tasks come from Orca on every refresh; only `closed` is ours to keep.
+  const memory = createBoardMemory()
+  let board: Board = { nodes: {}, complete: false }
+  let closed: DismissalStore = { entries: {}, legacyMergedAt: null }
   let loaded = false
   let loadPromise: Promise<void> | null = null
+  let loadError: string | null = null
   let lastGoodSnapshot: BoardSnapshot | null = null
   let lastWarnings: string[] = []
   let lastCollectAt = -Infinity
@@ -116,29 +130,32 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
   let saveChain: Promise<void> = Promise.resolve()
   let lastSaveError: string | null = null
   let needsSave = false
-  let evictionWarned = false
-  let trimWarned = false
   let disposed = false
 
+  // Until the records are read, nothing may be saved over them: a failed read is retried on the
+  // next refresh, and closings made meanwhile are kept in memory and merged in.
   async function ensureLoaded(): Promise<void> {
     if (loaded) return
     if (loadPromise) return loadPromise
     loadPromise = (async () => {
       try {
-        const raw = await options.orca.storage.get(STORAGE_KEY)
-        state = loadState(raw, now())
-        if (raw != null) {
-          const compact = serializeStateForStorage(state)
-          const compactText = JSON.stringify(compact)
-          // Legacy/verbose/oversized state gets one canonical compact save on the next
-          // successful refresh even when reconcile has no changes to report.
-          if (storageValueBytes(raw) > MAX_STORAGE_VALUE_BYTES || JSON.stringify(raw) !== compactText) needsSave = true
-        }
+        const [raw, legacy] = await Promise.all([
+          options.orca.storage.get(DISMISSALS_KEY),
+          options.orca.storage.get(LEGACY_STATE_KEY),
+        ])
+        const stored = parseDismissals(raw) ?? { entries: {}, legacyMergedAt: null }
+        if (raw != null && !parseDismissals(raw)) log('关闭记录无法识别，已忽略并从旧版状态重新迁移')
+        const merged = mergeLegacyDismissals(stored, legacy)
+        const early = closed.entries
+        closed = { ...merged.store, entries: { ...merged.store.entries, ...early } }
+        if (merged.changed || Object.keys(early).length > 0) needsSave = true
+        loaded = true
+        loadError = null
       } catch (error) {
-        log(`读取看板状态失败，已从空状态开始：${errorText(error)}`)
-        state = createEmptyState(now())
+        const message = errorText(error)
+        if (loadError !== message) log(`读取关闭记录失败，下次刷新重试：${message}`)
+        loadError = message
       }
-      loaded = true
     })()
     try {
       await loadPromise
@@ -147,54 +164,47 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
     }
   }
 
-  function saveState(): Promise<void> {
-    const fitted = fitStateToStorageBudget(state, now())
-    if (fitted.evicted.length > 0 && !evictionWarned) {
-      evictionWarned = true
-      log(`看板状态超过存储预算，已清理 ${fitted.evicted.length} 个旧已完成节点（保留活跃/等待/排队节点）`)
-    }
-    if (fitted.trimmed && !trimWarned) {
-      trimWarned = true
-      log('看板状态超过存储预算且已完成节点已清理，仍超限：已精简元数据后保存（保留活跃节点）')
-    }
-    if (fitted.state !== state) state = fitted.state
-    const snapshot = fitted.value
-    const payloadText = JSON.stringify(snapshot)
+  function saveClosed(): Promise<void> {
+    if (!loaded) return Promise.resolve()
+    const saving = closed
+    const value = serializeDismissals(saving)
     needsSave = true
     saveChain = saveChain.then(async () => {
       try {
-        await options.orca.storage.set(STORAGE_KEY, snapshot)
+        await options.orca.storage.set(DISMISSALS_KEY, value)
         lastSaveError = null
-        if (JSON.stringify(serializeStateForStorage(state)) === payloadText) needsSave = false
+        if (closed === saving) needsSave = false
       } catch (error) {
         const message = errorText(error)
-        needsSave = true
-        if (lastSaveError !== message) log(`保存看板状态失败（继续保留在内存中）：${message}`)
+        if (lastSaveError !== message) log(`保存关闭记录失败（继续保留在内存中）：${message}`)
         lastSaveError = message
       }
     })
     return saveChain
   }
 
+  function storageWarnings(): string[] {
+    return [
+      ...(loadError ? [`关闭记录读取失败，已关闭的任务可能暂时出现：${loadError}`] : []),
+      ...(lastSaveError ? [`关闭记录保存失败，仅在内存中生效：${lastSaveError}`] : []),
+    ]
+  }
+
   async function runRefresh(): Promise<BoardGetResponse> {
     try {
       await ensureLoaded()
-      const trackedSessionIds = [...new Set(Object.values(state.nodes)
-        .filter((node) => node.kind === 'session' && node.orcaSessionId)
-        .map((node) => node.orcaSessionId as string))].slice(0, 500)
-      const hiddenSessionIds = [...new Set(Object.values(state.nodes)
-        .filter((node) => node.kind === 'session' && node.orcaSessionId
-          && isEffectivelyDismissed(state, node.id))
-        .map((node) => node.orcaSessionId as string))].slice(0, 500)
-      const observation = await collector.collect(workerHints(state), trackedSessionIds, hiddenSessionIds)
+      const observation = await collector.collect()
       const at = now()
-      const result = reconcile(state, observation, at)
-      state = result.state
-      if (result.changed) needsSave = true
-      if (needsSave) await saveState()
+      board = buildBoard(observation, at, memory)
+      const review = reviewDismissals(board, closed.entries, at)
+      if (review.changed) {
+        closed = { ...closed, entries: review.dismissals }
+        needsSave = true
+      }
+      if (needsSave) await saveClosed()
       lastError = null
-      lastWarnings = observation.warnings ?? []
-      const snapshot = buildSnapshot(state, at)
+      lastWarnings = [...(observation.warnings ?? []), ...storageWarnings()]
+      const snapshot = buildSnapshot(board, closed.entries, at)
       lastGoodSnapshot = snapshot
       lastCollectAt = at
       return {
@@ -208,7 +218,7 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
       if (lastError !== message) log(`刷新看板数据失败：${message}`)
       lastError = message
       lastCollectAt = at
-      const snapshot = lastGoodSnapshot ?? buildSnapshot(state, at)
+      const snapshot = lastGoodSnapshot ?? buildSnapshot(board, closed.entries, at)
       const warnings = [`刷新失败，显示上次数据：${message}`]
       lastWarnings = warnings
       return { ok: false, error: message, snapshot, warnings }
@@ -234,6 +244,11 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
     } finally {
       if (inFlight === task) inFlight = null
     }
+  }
+
+  // The board only lives in memory; after a restart the first action has to build it.
+  async function ensureBoard(): Promise<void> {
+    if (!lastGoodSnapshot) await get()
   }
 
   async function openWorkspace(worktreeId: string): Promise<void> {
@@ -275,8 +290,8 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
   async function view(input: unknown): Promise<BoardViewResponse> {
     const id = validId(input)
     if (!id) return { ok: false, error: '无效的节点 ID' }
-    await ensureLoaded()
-    const node = state.nodes[id]
+    await ensureBoard()
+    const node = board.nodes[id]
     if (!node) return { ok: false, error: '找不到该节点，可能已被关闭或已结束' }
     if (node.kind === 'pseudo') return { ok: false, error: '直接工作区节点不支持查看' }
 
@@ -338,7 +353,7 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
     const seen = new Set<string>()
     while (parentId && !seen.has(parentId)) {
       seen.add(parentId)
-      const parent = state.nodes[parentId]
+      const parent = board.nodes[parentId]
       if (!parent) break
       if (parent.kind === 'session') {
         if (parent.chatId && parent.botName) {
@@ -367,8 +382,8 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
   async function openItem(input: unknown): Promise<BoardOpenItemResponse> {
     const id = validId(input)
     if (!id) return { ok: false, error: '无效的节点 ID' }
-    await ensureLoaded()
-    const node = state.nodes[id]
+    await ensureBoard()
+    const node = board.nodes[id]
     if (!node) return { ok: false, error: '找不到该节点，可能已被关闭或已结束' }
     const target = node.waitItem
     if (!target) return { ok: false, error: '该节点没有可跳转的 Item' }
@@ -415,20 +430,20 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
   async function dismiss(input: unknown): Promise<BoardDismissResponse> {
     const id = validId(input)
     if (!id) return { ok: false, error: '无效的节点 ID' }
-    await ensureLoaded()
+    await ensureBoard()
     const at = now()
-    const result = dismissNode(state, id, at)
+    const result = dismissNode(board, closed.entries, id, at)
     if (result.error) return { ok: false, error: result.error }
-    state = result.state
+    closed = { ...closed, entries: result.dismissals }
     needsSave = true
-    await saveState()
-    const snapshot = buildSnapshot(state, at)
+    await saveClosed()
+    const snapshot = buildSnapshot(board, closed.entries, at)
     lastGoodSnapshot = snapshot
     return {
       ok: true,
       message: result.message,
       snapshot,
-      ...(lastSaveError ? { warnings: [`状态保存失败，已在内存中隐藏：${lastSaveError}`] } : {}),
+      ...(storageWarnings().length > 0 ? { warnings: storageWarnings() } : {}),
     }
   }
 

@@ -1,5 +1,5 @@
-// The plugin's worker. Orca starts it on the panel's first request; it keeps the tracked board
-// state in orca.storage (storage:own) and reads the local Orca CLI read-only.
+// The plugin's worker. Orca starts it on the panel's first request; it rebuilds the
+// board from the local Orca CLI (read-only) and keeps only closing records in orca.storage.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createBoardService, type BoardService, type BoardServiceOptions } from './service.ts'
 

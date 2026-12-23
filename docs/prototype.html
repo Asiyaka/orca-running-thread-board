@@ -333,7 +333,7 @@
       <ul>
         <li>活跃任务：<b>运行中 / 等你处理 / 排队中 / 启动中</b>。等你处理（<code>waiting</code>、<code>blocked</code>）仍然算任务在跑。</li>
         <li>没有产生工作的空会话不显示。</li>
-        <li>已结束节点（Worker 完成或失败、会话完成且无活跃 Worker）留在板上直到关闭；首次打开不回填历史。</li>
+        <li>已结束节点（Worker 完成或失败、会话完成且无活跃 Worker）保留 7 天或直到关闭；看板每次从 Orca 重建，没被看到过运行的任务也会出现。</li>
       </ul>
     </div>
     <div class="note">
@@ -591,7 +591,7 @@
         '<span class="lg"><i class="d-run"></i>运行中</span>' +
         '<span class="lg"><i class="d-wait"></i>等你处理</span>' +
         '<span class="lg"><i class="d-queue"></i>排队中</span>' +
-        '<span class="lg"><i class="d-done"></i>已完成（留板直到关闭）</span>' +
+        '<span class="lg"><i class="d-done"></i>已完成（保留 7 天或直到关闭）</span>' +
       '</div>' +
     '</div>';
   }

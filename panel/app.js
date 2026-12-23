@@ -314,7 +314,7 @@ function headHtml(stats, roots) {
       '<span class="lg"><i class="d-hold"></i>等待中</span>' +
       '<span class="lg"><i class="d-wait"></i>等你处理</span>' +
       '<span class="lg"><i class="d-queue"></i>排队中</span>' +
-      '<span class="lg"><i class="d-done"></i>已完成（留板直到关闭）</span>' +
+      '<span class="lg"><i class="d-done"></i>已完成（保留 7 天或直到关闭）</span>' +
     '</div>' +
   '</div>'
 }
