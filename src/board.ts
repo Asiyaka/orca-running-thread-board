@@ -24,6 +24,18 @@ import {
 
 export const PSEUDO_ROOT_ID = 'pseudo:workspaces'
 
+// Direct sessions are grouped by workspace and worktree. The worktree id keeps two
+// same-name folders distinct when Orca does not expose a filesystem path.
+function directWorkspaceKey(session: ObservedSession | undefined): string {
+  const workspace = session?.workspace?.trim() || '工作区'
+  return `${workspace}\u0000${session?.worktreeId ?? ''}`
+}
+
+function directWorkspaceName(session: ObservedSession | undefined, duplicateName: boolean): string {
+  const workspace = session?.workspace?.trim() || '工作区'
+  return duplicateName && session?.worktreeId ? `${workspace} · ${session.worktreeId}` : workspace
+}
+
 export type BoardNode = {
   id: string
   kind: NodeKind
@@ -151,9 +163,36 @@ export function buildBoard(
   const nodes: Record<string, BoardNode> = {}
   const botsById = new Map(observation.bots.map((bot) => [bot.id, bot]))
 
+  // Keep one direct workspace compact. When several exist, add a collapsible level
+  // so identical session titles can be scanned by folder.
+  const directGroups = new Map<string, ObservedSession>()
+  const seenDirectSessions = new Set<string>()
+  for (const session of observation.sessions) {
+    if (!session.isDirect || seenDirectSessions.has(session.orcaSessionId)) continue
+    seenDirectSessions.add(session.orcaSessionId)
+    directGroups.set(directWorkspaceKey(session), session)
+  }
+  const groupedDirectWorkspaces = directGroups.size > 1
+  const workspaceNameCounts = new Map<string, number>()
+  for (const session of directGroups.values()) {
+    const name = directWorkspaceName(session, false)
+    workspaceNameCounts.set(name, (workspaceNameCounts.get(name) ?? 0) + 1)
+  }
+
   const ensureRoot = (session: ObservedSession | undefined): string => {
     if (!session?.botId) {
       nodes[PSEUDO_ROOT_ID] ??= makeNode({ id: PSEUDO_ROOT_ID, kind: 'pseudo', name: '直接工作区（非 Bot）' })
+      if (groupedDirectWorkspaces) {
+        const id = `pseudo:workspace:${encodeURIComponent(directWorkspaceKey(session))}`
+        if (!nodes[id]) {
+          const plainName = directWorkspaceName(session, false)
+          nodes[id] = makeNode({
+            id, kind: 'pseudo', parentId: PSEUDO_ROOT_ID,
+            name: directWorkspaceName(session, (workspaceNameCounts.get(plainName) ?? 0) > 1),
+          })
+        }
+        return id
+      }
       return PSEUDO_ROOT_ID
     }
     const id = `bot:${session.botId}`
@@ -446,6 +485,7 @@ export function buildSnapshot(board: Board, dismissals: Dismissals, now: number)
 
   const roots = Object.values(board.nodes)
     .filter((node) => (node.kind === 'bot' || node.kind === 'pseudo')
+      && !node.parentId
       && !dismissals[node.id]
       && visibleChildren(node.id).length > 0)
     .sort(compareNodes)

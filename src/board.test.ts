@@ -277,6 +277,27 @@ test('direct workspace sessions live under the collapsible pseudo root', () => {
   assert.deepEqual(sim.close('session:direct-1', T0 + 4_000).roots, [])
 })
 
+test('multiple direct workspaces get collapsible groups with session hierarchy intact', () => {
+  const snapshot = simulate().refresh(makeObservation({
+    sessions: [
+      observedSession('direct-a', {
+        botId: null, botName: null, isDirect: true, workspace: '项目 A', worktreeId: 'folder:a',
+        where: 'workspace · 项目 A', name: 'hi', status: 'working',
+      }),
+      observedSession('direct-b', {
+        botId: null, botName: null, isDirect: true, workspace: '项目 B', worktreeId: 'folder:b',
+        where: 'workspace · 项目 B', name: 'hi', status: 'waiting', waitNote: '等你处理',
+      }),
+    ],
+  }), T0)
+  const pseudo = mustFind(snapshot, 'pseudo:workspaces')
+  assert.deepEqual(pseudo.children.map((node) => node.name), ['项目 A', '项目 B'])
+  assert.equal(pseudo.children[0].children[0].id, 'session:direct-a')
+  assert.equal(pseudo.children[1].children[0].id, 'session:direct-b')
+  assert.equal(pseudo.children[1].status, 'working')
+  assert.equal(snapshot.stats.waiting, 1)
+})
+
 test('session agent/model labels follow the observation and skip empty parts', () => {
   const label = (agent: string | null, model: string | null) => mustFind(simulate().refresh(makeObservation({
     sessions: [observedSession('sess-1', { agent, model })],

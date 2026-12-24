@@ -236,6 +236,15 @@ function subHtml(node) {
   }
   if (node.kind === 'pseudo') {
     const ps = count(node)
+    // Workspace groups summarize their own subtree so users can scan folders quickly.
+    if (node.id !== 'pseudo:workspaces') {
+      const parts = []
+      if (ps.liveSessions > 0) parts.push(`${ps.liveSessions} 个会话`)
+      if (ps.runningWorkers > 0) parts.push(`${ps.runningWorkers} Worker 运行`)
+      if (ps.waiting > 0) parts.push(`${ps.waiting} 等你处理`)
+      if (ps.waitingExternal > 0) parts.push(`${ps.waitingExternal} 等待中`)
+      return parts.join(' · ') || '全部任务已完成'
+    }
     return ps.liveSessions > 0 ? `${ps.liveSessions} 个会话在跑 · 普通 workspace 会话` : '全部会话已完成'
   }
   return ''
