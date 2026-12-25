@@ -13,6 +13,7 @@ function loadPanel() {
     dataset: {},
     classList: { add() {}, remove() {} },
     querySelectorAll() { return [] },
+    setAttribute() {},
     addEventListener() {},
   })
   const els: Record<string, ReturnType<typeof makeEl>> = {
@@ -238,5 +239,67 @@ test('panel links the concrete Item #N in wait notes and opens its session + sid
   await new Promise((resolve) => setTimeout(resolve, 0))
   assert.ok(requests.some((r) => r.name === 'board.openItem' && r.input.id === 'session:item'), 'item click must call board.openItem')
   assert.ok(!requests.some((r) => r.name === 'board.view'), 'item click must not call board.view')
+})
+
+test('已关闭工作区沿用树布局，刷新时保留折叠且会话只有打开操作', () => {
+  const { context, els, listeners } = loadPanel()
+  vm.runInContext(`
+    const closedFixture = {
+      ok: true,
+      groups: [{ id: 'folder:qa', name: 'QA <回归>', path: '/qa', sessions: [{
+        id: 'original-session', title: '历史 <会话>', activityAt: 1798169353000, observedClosedAt: null,
+      }] }],
+    }
+    state.view = 'closed'
+    state.closed = closedFixture
+    renderAll()
+  `, context)
+  assert.ok(els.head.innerHTML.includes('1 条会话'))
+  assert.ok(els.tree.innerHTML.includes('QA &lt;回归&gt;'))
+  assert.ok(els.tree.innerHTML.includes('class="children" role="group"'))
+  assert.ok(els.tree.innerHTML.includes('ico-session'))
+  assert.ok(els.tree.innerHTML.includes('最后活动'))
+  assert.ok(els.tree.innerHTML.includes('data-action="open-closed" data-id="original-session"'))
+  assert.ok(!els.tree.innerHTML.includes('data-action="close"'))
+  assert.ok(!els.tree.innerHTML.includes('meta-top'))
+
+  const toggle = { dataset: { toggle: 'closed:workspace:folder:qa' } }
+  const click = () => listeners.click[0]({ target: { closest: () => toggle } })
+  click()
+  assert.ok(els.tree.innerHTML.includes('kind-pseudo is-collapsed'))
+  assert.ok(els.tree.innerHTML.includes('aria-expanded="false"'))
+  // 刷新响应会替换对象引用，折叠必须跟随工作区 ID 而不是对象。
+  vm.runInContext('state.closed = JSON.parse(JSON.stringify(closedFixture)); renderAll()', context)
+  assert.ok(els.tree.innerHTML.includes('kind-pseudo is-collapsed'))
+  assert.equal(vm.runInContext('state.collapsed.has("closed:workspace:folder:qa")', context), false)
+  click()
+  assert.ok(!els.tree.innerHTML.includes('kind-pseudo is-collapsed'))
+})
+
+test('已关闭会话按项目 ID 合并工作区，项目和工作区可独立折叠', () => {
+  const { context, els } = loadPanel()
+  vm.runInContext(`
+    const workspace = (id, name, project) => ({
+      id, name, project, sessions: [{ id: 'session-' + id, title: '会话 ' + id }],
+    })
+    const project = { id: 'repo-a', name: '同名项目' }
+    state.view = 'closed'
+    state.closed = { ok: true, groups: [
+      workspace('a-test', 'test', project),
+      workspace('b-main', 'main', { id: 'repo-b', name: '同名项目' }),
+      workspace('a-main', 'main', project),
+      workspace('solo', '独立', { id: 'repo-solo', name: '独立' }),
+    ] }
+    toggleCollapse('closed:project:repo-a')
+    toggleCollapse('closed:workspace:a-test')
+    toggleCollapse('closed:project:repo-a')
+  `, context)
+  const html = els.tree.innerHTML
+  assert.ok(html.includes('2 个工作区 · 2 条会话'))
+  assert.ok(html.indexOf('data-row="closed:workspace:a-main"') < html.indexOf('data-row="closed:project:repo-b"'))
+  assert.ok(html.includes('kind-pseudo is-collapsed" data-id="closed:workspace:a-test"'))
+  assert.ok(!html.includes('kind-pseudo is-collapsed" data-id="closed:project:repo-a"'))
+  assert.ok(!html.includes('closed:project:repo-solo'))
+  assert.ok(html.includes('data-action="open-closed" data-id="session-a-main"'))
 })
 

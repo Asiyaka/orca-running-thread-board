@@ -65,6 +65,26 @@ export type BoardViewResponse = {
 
 export type BoardOpenItemResponse = BoardViewResponse
 
+/** 与运行树分开传输。本机读取失败时，面板清除旧列表以免展示已归档的条目。 */
+export type ClosedSessionsResponse = {
+  ok: boolean
+  groups: Array<{
+    id: string
+    name: string
+    path: string | null
+    /** Git 项目用稳定 ID 合并多个工作区；独立目录和未知项目没有这一层。 */
+    project?: { id: string; name: string } | null
+    sessions: Array<{
+      id: string
+      title: string
+      activityAt: number | null
+      observedClosedAt: number | null
+    }>
+  }>
+  unverified?: number
+  error?: string
+}
+
 export type BoardDismissResponse = {
   ok: boolean
   message?: string
@@ -79,5 +99,7 @@ declare module 'orca' {
     'board.view': { input: { id: string }; output: BoardViewResponse }
     'board.openItem': { input: { id: string }; output: BoardOpenItemResponse }
     'board.dismiss': { input: { id: string }; output: BoardDismissResponse }
+    'board.closed.list': { input?: Record<string, never>; output: ClosedSessionsResponse }
+    'board.closed.open': { input: { id: string }; output: BoardViewResponse }
   }
 }

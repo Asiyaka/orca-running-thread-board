@@ -95,6 +95,22 @@ body {
   overflow: hidden;
 }
 
+/* 用主题色区分当前视图，右侧刷新和下方会话行沿用看板按钮。 */
+.p-views {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--rtb-border);
+}
+.p-views .btn[aria-pressed="true"] {
+  background: color-mix(in srgb, var(--rtb-action-view) 17%, transparent);
+  border-color: color-mix(in srgb, var(--rtb-action-view) 48%, transparent);
+  color: color-mix(in srgb, var(--rtb-action-view) 65%, var(--rtb-fg));
+}
+.closed-count { margin-inline-start: 4px; }
+.closed-refresh { margin-inline-start: auto; }
+
 .p-head {
   flex: 0 0 auto;
   padding: 11px 12px 9px;
@@ -237,10 +253,10 @@ body {
 .node > .row.is-hold:hover {
   background: color-mix(in srgb, var(--rtb-row-hold) var(--rtb-tint-hold-hover), transparent);
 }
-.node > .row.is-done {
+.node > .row.is-done, .node > .row.is-closed {
   background: color-mix(in srgb, var(--type-c, var(--rtb-muted)) var(--rtb-tint-done), transparent);
 }
-.node > .row.is-done:hover {
+.node > .row.is-done:hover, .node > .row.is-closed:hover {
   background: color-mix(in srgb, var(--type-c, var(--rtb-muted)) var(--rtb-tint-hover), transparent);
 }
 .row.flash { animation: rowflash .95s ease-out; }
@@ -490,7 +506,9 @@ body {
 .row:not(.is-done) .actions { opacity: 0; transition: opacity .12s ease; }
 .row:not(.is-done):hover .actions,
 .row:not(.is-done):focus-within .actions { opacity: 1; }
-.row.is-done .actions { opacity: 1; }
+.row.is-done .actions, .row.is-closed .actions { opacity: 1; }
+.row.is-closed > .meta { align-self: center; }
+.row.is-closed .btn:disabled { opacity: .55; cursor: wait; }
 
 .children {
   margin-left: 12px;

@@ -119,6 +119,8 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
 
 `execution: "trusted-worker"`：插件 worker 以当前用户账号权限运行独立 Node 进程，因此能以只读方式执行本机 Orca CLI，并只读打开本地 Orca 会话记录数据库读取会话的 provider/model（`node:sqlite` read-only 连接，只执行 `SELECT`，不写入、不修改 Orca 数据）；没有申请未使用的 `workspace:read` / `agent:read` 等。没有外部 npm 依赖、网络请求、图片或字体资源。
 
+顶部的「已关闭」按工作区列出本机 Orca 中没有标签页、没有后台运行且确认未归档的 Codex 会话。插件通过 Orca 会话的 `providerHandleChain` 和 `accountHome` 查对应账户的 Codex 线程，通过 `threads.archived = 0` 确认未归档，两套数据库均为只读。无法确认归档状态的条目不会显示。存量会话显示最后活动时间，读取期间观察到标签页消失时显示检测时间。点击「打开」会复核当前状态，再按原 Orca 会话 ID 定位标签页。看板行上的「关闭」按钮只隐藏看板节点，普通关闭请用 Orca 标签页上的 ×。
+
 ## 已知限制与口径
 
 - 仅本地：`--environment local`，不包含其他机器 / 配对服务器。

@@ -1,4 +1,4 @@
-// 运行线程看板 panel: polls the plugin worker via window.orca.plugin.request.
+// 运行线程看板面板：通过 Orca 插件桥读取当前视图；仅打开操作会切换真实标签页。
 const SVG = {
   chat: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"><path d="M3 3.75h10A1.25 1.25 0 0 1 14.25 5v5A1.25 1.25 0 0 1 13 11.25h-5.6L4.25 13.5v-2.25H3A1.25 1.25 0 0 1 1.75 10V5A1.25 1.25 0 0 1 3 3.75Z"/></svg>',
   term: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="m5.2 6.6 2 1.4-2 1.4M8.6 9.4h2.2"/></svg>',
@@ -28,6 +28,11 @@ const state = {
   filterActive: false,
   flash: null,
   loaded: false,
+  view: 'running',
+  closed: null,
+  // 两个视图独立保留折叠状态，刷新会话列表时按工作区 ID 复用。
+  closedCollapsed: new Set(),
+  openingClosed: new Set(),
 }
 
 const headEl = document.getElementById('head')
@@ -39,6 +44,8 @@ const toastEl = document.getElementById('toast')
 let toastTimer = null
 let pollTimer = null
 let getInFlight = null
+let closedGetInFlight = null
+let headMarkup = ''
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => {
@@ -246,19 +253,30 @@ function subHtml(node) {
   return ''
 }
 
+/** 两个视图共用树的缩进、图标和两行布局；各自生成详情和操作。 */
+function treeNodeHtml(node, { collapsed = false, rowClass = '', nodeClass = '', detail, meta = '', children = '' }) {
+  const id = esc(node.id)
+  const name = esc(node.name)
+  const expanded = collapsed ? 'false' : 'true'
+  const toggle = children
+    ? `<button class="chev" type="button" data-toggle="${id}" aria-expanded="${expanded}" aria-label="${collapsed ? '展开' : '折叠'} ${name}">${SVG.chev}</button>`
+    : '<span class="chev-space"></span>'
+  const aria = children ? ` aria-expanded="${expanded}"` : ''
+  return `<div class="node kind-${esc(node.kind)}${collapsed ? ' is-collapsed' : ''}${nodeClass}" data-id="${id}" role="treeitem"${aria}>` +
+    `<div class="row${rowClass}" data-row="${id}">` +
+      toggle + icon(node) +
+      `<div class="label"><div class="name" title="${name}">${name}</div><div class="sub">${detail}</div></div>` +
+      meta +
+    '</div>' + (children ? `<div class="children" role="group">${children}</div>` : '') + '</div>'
+}
+
+/** 为运行树行生成任务状态和操作，再交给共用的树布局。 */
 function nodeHtml(node) {
-  const kids = node.children || []
-  const hasKids = kids.length > 0
-  const collapsed = state.collapsed.has(node.id)
   const done = node.status === 'done'
   const isRunning = node.status === 'working'
   const isWait = node.status === 'waiting' || node.status === 'blocked'
   const isHold = node.status === 'waiting_external'
   const flashing = state.flash && state.flash.id === node.id && Date.now() < state.flash.until
-
-  const chev = hasKids
-    ? `<button class="chev" type="button" data-toggle="${esc(node.id)}" aria-label="${collapsed ? '展开' : '折叠'}">${SVG.chev}</button>`
-    : '<span class="chev-space"></span>'
 
   let timeHtml = ''
   if (done) {
@@ -277,19 +295,14 @@ function nodeHtml(node) {
     actions = `<div class="actions">${viewBtn}${closeBtn}</div>`
   }
 
-  const rowCls = `row${done ? ' is-done' : ''}${isRunning ? ' is-run' : ''}${isWait ? ' is-wait' : ''}${isHold ? ' is-hold' : ''}${flashing ? ' flash' : ''}`
-  const nodeCls = `node kind-${esc(node.kind)}${collapsed ? ' is-collapsed' : ''}${done ? ' is-done-node' : ''}`
-  const aria = hasKids ? ` role="treeitem" aria-expanded="${collapsed ? 'false' : 'true'}"` : ' role="treeitem"'
-  const kidsHtml = hasKids
-    ? `<div class="children" role="group">${kids.map(nodeHtml).join('')}</div>`
-    : ''
-
-  return `<div class="${nodeCls}" data-id="${esc(node.id)}"${aria}>` +
-    `<div class="${rowCls}" data-row="${esc(node.id)}">` +
-      chev + icon(node) +
-      `<div class="label"><div class="name" title="${esc(node.name)}">${esc(node.name)}</div><div class="sub">${subHtml(node)}</div></div>` +
-      (node.kind === 'pseudo' ? '' : `<div class="meta"><div class="meta-top">${pill(node.status)}${timeHtml}</div>${actions}</div>`) +
-    '</div>' + kidsHtml + '</div>'
+  return treeNodeHtml(node, {
+    collapsed: state.collapsed.has(node.id),
+    rowClass: `${done ? ' is-done' : ''}${isRunning ? ' is-run' : ''}${isWait ? ' is-wait' : ''}${isHold ? ' is-hold' : ''}${flashing ? ' flash' : ''}`,
+    nodeClass: done ? ' is-done-node' : '',
+    detail: subHtml(node),
+    meta: node.kind === 'pseudo' ? '' : `<div class="meta"><div class="meta-top">${pill(node.status)}${timeHtml}</div>${actions}</div>`,
+    children: (node.children || []).map(nodeHtml).join(''),
+  })
 }
 
 function headHtml(stats, roots) {
@@ -350,16 +363,95 @@ function emptyFilteredHtml() {
 }
 
 function renderHead() {
+  const showingClosed = state.view === 'closed'
+  const closedCount = showingClosed && state.closed?.ok
+    ? state.closed.groups.reduce((total, group) => total + group.sessions.length, 0) : null
+  const navigation = '<nav class="p-views" aria-label="看板视图">' +
+    `<button type="button" class="btn" data-action="show-running" aria-pressed="${!showingClosed}">运行看板</button>` +
+    `<button type="button" class="btn" data-action="show-closed" aria-pressed="${showingClosed}">已关闭</button>` +
+    (closedCount === null ? '' : `<span class="p-count closed-count">${closedCount} 条会话</span>`) +
+    (showingClosed ? '<button type="button" class="btn btn-view closed-refresh" data-action="refresh-closed">刷新</button>' : '') +
+    '</nav>'
   const snap = state.snapshot
-  headEl.innerHTML = headHtml(totalStats(snap.roots), displayedRoots())
+  const html = navigation + (showingClosed ? '' : headHtml(totalStats(snap.roots), displayedRoots()))
+  if (headMarkup !== html) {
+    headMarkup = html
+    headEl.innerHTML = html
+  }
 }
 
 function renderWarn() {
-  warnEl.innerHTML = warnHtml()
+  if (state.view === 'running') {
+    warnEl.innerHTML = warnHtml()
+    return
+  }
+  const unavailable = state.closed?.unverified
+  const warning = state.closed?.error || (unavailable ? `${unavailable} 条会话的归档状态无法核实` : '')
+  warnEl.innerHTML = warning ? `<div class="p-warn" role="status">${esc(warning)}</div>` : ''
+}
+
+/** 工作区按稳定 ID 折叠。只有检测到关闭的会话才用关闭时间替代最后活动时间。 */
+function closedWorkspaceHtml(group) {
+  const id = `closed:workspace:${group.id}`
+  const path = group.path ? `<div class="workspace-path" title="${esc(group.path)}">${esc(group.path)}</div>` : ''
+  const children = group.sessions.map((session) => {
+    const value = session.observedClosedAt ?? session.activityAt
+    const label = session.observedClosedAt ? '检测到关闭' : '历史会话 · 最后活动'
+    const time = Number.isFinite(value) ? new Date(value).toLocaleString() : ''
+    const detail = time ? `${label} ${time}` : '历史会话'
+    const pending = state.openingClosed.has(session.id)
+    const button = `<button class="btn btn-view" type="button" data-action="open-closed" ` +
+      `data-id="${esc(session.id)}"${pending ? ' disabled' : ''}>${pending ? '打开中…' : '打开'}</button>`
+    return treeNodeHtml({ id: session.id, name: session.title, kind: 'session' }, {
+      rowClass: ' is-closed',
+      detail: esc(detail),
+      meta: `<div class="meta"><div class="actions">${button}</div></div>`,
+    })
+  }).join('')
+  return treeNodeHtml({ id, name: group.name, kind: 'pseudo' }, {
+    collapsed: state.closedCollapsed.has(id),
+    detail: `<div class="workspace-summary">${group.sessions.length} 条会话</div>${path}`,
+    children,
+  })
+}
+
+/** 延续运行树的项目层级：单个同名工作区直接显示，多个工作区挂在项目下。 */
+function closedTreeHtml() {
+  if (!state.closed || !state.closed.groups.length) {
+    const label = !state.closed ? '正在读取已关闭会话…'
+      : state.closed.ok ? '暂无已关闭的本机 Codex 会话' : '已关闭会话暂不可用'
+    return `<div class="empty">${SVG.empty}<div class="empty-title">${label}</div></div>`
+  }
+  const projects = new Map()
+  for (const group of state.closed.groups) {
+    if (!group.project) continue
+    const workspaces = projects.get(group.project.id) ?? []
+    workspaces.push(group)
+    projects.set(group.project.id, workspaces)
+  }
+  return state.closed.groups.map((group) => {
+    const project = group.project
+    const workspaces = project && projects.get(project.id)
+    if (!workspaces || (workspaces.length === 1 && project.name === group.name)) return closedWorkspaceHtml(group)
+    // 以项目最新工作区的位置为准，保留后台返回的最近活动排序。
+    if (workspaces[0] !== group) return ''
+    const id = `closed:project:${project.id}`
+    const sessions = workspaces.reduce((total, workspace) => total + workspace.sessions.length, 0)
+    return treeNodeHtml({ id, name: project.name, kind: 'pseudo' }, {
+      collapsed: state.closedCollapsed.has(id),
+      detail: `${workspaces.length} 个工作区 · ${sessions} 条会话`,
+      children: workspaces.map(closedWorkspaceHtml).join(''),
+    })
+  }).join('')
 }
 
 function renderTree() {
   const scrollTop = treeEl.scrollTop
+  if (state.view === 'closed') {
+    treeEl.innerHTML = closedTreeHtml()
+    treeEl.scrollTop = scrollTop
+    return
+  }
   if (!state.loaded) {
     treeEl.innerHTML = `<div class="empty loading">${SVG.empty}` +
       '<div class="empty-title">正在读取本机 Orca 任务…</div>' +
@@ -375,6 +467,8 @@ function renderTree() {
 }
 
 function renderAll() {
+  treeEl.setAttribute('aria-label', state.view === 'closed' ? '已关闭会话' : '运行线程树')
+  footEl.hidden = state.view === 'closed'
   renderHead()
   renderWarn()
   renderTree()
@@ -514,8 +608,9 @@ function schedulePoll(delay) {
 
 async function pollOnce() {
   if (document.visibilityState !== 'visible') return
-  await refreshBoard()
-  schedulePoll(2000)
+  if (state.view === 'closed') await refreshClosed()
+  else await refreshBoard()
+  schedulePoll(state.view === 'closed' ? 5000 : 2000)
 }
 
 function startPollingNow() {
@@ -525,6 +620,61 @@ function startPollingNow() {
   }
   stopTimer()
   void pollOnce()
+}
+
+/** 只在已关闭视图发起独立轮询。失败就替换旧快照，不能继续显示归档状态过期的条目。 */
+function refreshClosed() {
+  if (!closedGetInFlight) {
+    closedGetInFlight = (async () => {
+      let next
+      try {
+        const answer = await request('board.closed.list', {})
+        if (!answer || !Array.isArray(answer.groups)) throw new Error('返回了无效的会话列表')
+        next = answer
+      } catch (error) {
+        next = { ok: false, groups: [], error: `无法读取已关闭会话：${errText(error)}` }
+      }
+      const changed = JSON.stringify(state.closed) !== JSON.stringify(next)
+      state.closed = next
+      if (changed && state.view === 'closed') {
+        renderHead()
+        renderWarn()
+        renderTree()
+      }
+    })().finally(() => { closedGetInFlight = null })
+  }
+  return closedGetInFlight
+}
+
+/** 开过原会话才移出列表；失败时保留并允许重试。 */
+async function handleOpenClosed(id) {
+  if (state.openingClosed.has(id)) return
+  state.openingClosed.add(id)
+  renderTree()
+  try {
+    const result = await request('board.closed.open', { id })
+    if (!result?.ok || result.id !== id) {
+      showToast(result?.error || '未能定位原会话')
+      return
+    }
+    showToast(result.message || '已在 Orca 中打开原会话')
+    // 先等可能早于打开动作发起的读取完成，再移除成功打开的行，避免旧响应把行加回来。
+    await closedGetInFlight
+    if (state.closed?.ok) {
+      state.closed.groups = state.closed.groups
+        .map((group) => ({ ...group, sessions: group.sessions.filter((session) => session.id !== id) }))
+        .filter((group) => group.sessions.length)
+    }
+    if (state.view === 'closed') void refreshClosed()
+  } catch (error) {
+    showToast(`打开会话失败：${errText(error)}`)
+  } finally {
+    state.openingClosed.delete(id)
+    if (state.view === 'closed') {
+      renderHead()
+      renderTree()
+    }
+  }
 }
 
 async function handleView(id) {
@@ -588,10 +738,16 @@ async function handleClose(id) {
   }
 }
 
-function toggleCollapse(id) {
-  if (state.collapsed.has(id)) state.collapsed.delete(id)
-  else state.collapsed.add(id)
+/** 重绘替换了原按钮。恢复键盘焦点，便于连续展开或折叠同一组。 */
+function toggleCollapse(id, restoreFocus = false) {
+  const collapsed = state.view === 'closed' ? state.closedCollapsed : state.collapsed
+  if (collapsed.has(id)) collapsed.delete(id)
+  else collapsed.add(id)
   renderAll()
+  if (restoreFocus) {
+    const buttons = Array.from(treeEl.querySelectorAll('[data-toggle]'))
+    buttons.find((button) => button.dataset.toggle === id)?.focus({ preventScroll: true })
+  }
 }
 
 function toggleAll() {
@@ -640,15 +796,31 @@ function bindEvents() {
       return
     }
     if (target.dataset.toggle) {
-      toggleCollapse(target.dataset.toggle)
+      toggleCollapse(target.dataset.toggle, document.activeElement === target)
       return
     }
     const action = target.dataset.action
+    if (action === 'show-running' || action === 'show-closed') {
+      const view = action === 'show-closed' ? 'closed' : 'running'
+      if (state.view !== view) {
+        state.view = view
+        // 每次进入都重新确认归档状态，不复用离开期间可能已过期的列表。
+        if (view === 'closed') state.closed = null
+        renderAll()
+        startPollingNow()
+      }
+      return
+    }
+    if (action === 'refresh-closed') {
+      void refreshClosed()
+      return
+    }
     const id = target.dataset.id
     if (!id) return
     if (action === 'view') void handleView(id)
     else if (action === 'open-item') void handleOpenItem(id)
     else if (action === 'close') void handleClose(id)
+    else if (action === 'open-closed') void handleOpenClosed(id)
   })
 
   document.addEventListener('visibilitychange', () => {

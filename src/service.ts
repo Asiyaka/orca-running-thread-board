@@ -1,5 +1,5 @@
-// 看板服务：收集数据并维护短期缓存、关闭记录，处理 board.get / view / dismiss / openItem。
-// view 会切换 Orca 的会话、工作区或终端；数据收集与关闭记录不改变真实任务状态。
+// 看板服务：维护运行树、看板隐藏记录和已关闭会话列表。
+// 定位请求会切换 Orca 的会话、工作区或终端；列表查询只读，隐藏只改变看板。
 import {
   buildBoard,
   buildSnapshot,
@@ -20,7 +20,8 @@ import {
 import type { Collector } from './collector.ts'
 import { createLiveCollector } from './collector.ts'
 import { WORKER_CACHE_KEY } from './worker-history.ts'
-import { revealSession } from './session-navigation.ts'
+import { createClosedSessionReader, type ClosedSessionReader } from './closed-sessions.ts'
+import { orcaSessionIdPattern, revealSession } from './session-navigation.ts'
 import {
   createOrcaCliClient,
   isSafeWorktreeId,
@@ -36,6 +37,7 @@ import type {
   BoardOpenItemResponse,
   BoardSnapshot,
   BoardViewResponse,
+  ClosedSessionsResponse,
 } from './protocol.ts'
 
 export type OrcaHostLike = {
@@ -62,6 +64,8 @@ export type BoardServiceOptions = {
   opener?: BoardOpener
   /** 精确定位已有的直接工作区会话；测试注入替身以免操作真实 Orca。 */
   sessionRevealer?: (sessionId: string) => Promise<void>
+  /** 注入会话读取器，便于在测试中隔离本机 Orca/Codex 数据。 */
+  closedSessions?: ClosedSessionReader
   cli?: OrcaCli
   now?: () => number
   ttlMs?: number
@@ -73,6 +77,8 @@ export type BoardService = {
   view(input: unknown): Promise<BoardViewResponse>
   openItem(input: unknown): Promise<BoardOpenItemResponse>
   dismiss(input: unknown): Promise<BoardDismissResponse>
+  listClosed(): Promise<ClosedSessionsResponse>
+  openClosed(input: unknown): Promise<BoardViewResponse>
   dispose(): void
 }
 
@@ -118,6 +124,12 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
     },
   })
   const opener: BoardOpener = options.opener ?? cli
+  const closedSessions = options.closedSessions ?? createClosedSessionReader({ now })
+  type ClosedWorkspaceLabel = Pick<ClosedSessionsResponse['groups'][number], 'name' | 'path' | 'project'>
+  let worktreeLabels = new Map<string, ClosedWorkspaceLabel>()
+  let worktreeLabelsUntil = -Infinity
+  let closedListPending: Promise<ClosedSessionsResponse> | null = null
+  const openingClosed = new Set<string>()
 
   // Tasks come from Orca on every refresh; only `closed` is ours to keep.
   const memory = createBoardMemory()
@@ -282,6 +294,88 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
         error instanceof OrcaCliError ? error.code : 'open_failed',
         hostError ? `${cliError}（工作区 API：${hostError}）` : cliError,
       )
+    }
+  }
+
+  /** 工作区名称只用于显示。缓存 CLI 元数据，无法读取时继续按持久工作区 ID 分组。 */
+  async function closedWorkspaceLabels() {
+    if (now() >= worktreeLabelsUntil) {
+      worktreeLabelsUntil = now() + 60_000
+      try {
+        const result = await cli.run('worktreePs') as { worktrees?: Array<Record<string, unknown>> }
+        const labels = new Map<string, ClosedWorkspaceLabel>()
+        for (const row of result?.worktrees ?? []) {
+          if (!row || typeof row.worktreeId !== 'string') continue
+          const repo = typeof row.repo === 'string' ? row.repo : ''
+          const displayName = typeof row.displayName === 'string' ? row.displayName : ''
+          const name = displayName || repo
+          const repoId = typeof row.repoId === 'string' ? row.repoId : ''
+          // 同名项目可能是不同仓库。目录工作区即使有 repoId，也继续作为独立分组。
+          const project = repoId && repo && row.workspaceKind !== 'folder' ? { id: repoId, name: repo } : null
+          if (name) labels.set(row.worktreeId, { name, project, path: typeof row.path === 'string' ? row.path : null })
+        }
+        worktreeLabels = labels
+      } catch {
+        worktreeLabelsUntil = now() + 10_000
+      }
+    }
+    return worktreeLabels
+  }
+
+  /** 同时打开多个面板时合用一次读取。归档状态每次重新查，工作区名称另行缓存。 */
+  function listClosed(): Promise<ClosedSessionsResponse> {
+    if (closedListPending) return closedListPending
+    closedListPending = (async () => {
+      try {
+        const { sessions, unverified } = await closedSessions.read()
+        const labels = sessions.length ? await closedWorkspaceLabels() : worktreeLabels
+        const groups = new Map<string, ClosedSessionsResponse['groups'][number]>()
+        sessions.sort((a, b) => (b.observedClosedAt ?? b.activityAt ?? 0) - (a.observedClosedAt ?? a.activityAt ?? 0)
+          || a.id.localeCompare(b.id))
+        for (const { workspaceId, ...session } of sessions) {
+          let group = groups.get(workspaceId)
+          if (!group) {
+            const known = labels.get(workspaceId)
+            const delimiter = workspaceId.indexOf('::')
+            const path = delimiter >= 0 ? workspaceId.slice(delimiter + 2) : null
+            const name = path?.split(/[\\/]/).filter(Boolean).at(-1) ?? workspaceId
+            group = {
+              id: workspaceId, name: known?.name ?? name, path: known?.path ?? path,
+              project: known?.project ?? null, sessions: [],
+            }
+            groups.set(workspaceId, group)
+          }
+          group.sessions.push(session)
+        }
+        return { ok: true, groups: [...groups.values()], unverified }
+      } catch {
+        return { ok: false, groups: [], error: '无法读取本机已关闭会话，请刷新重试' }
+      }
+    })().finally(() => { closedListPending = null })
+    return closedListPending
+  }
+
+  /** 只定位重新核实仍未归档的原会话，避免旧列表把后来归档的条目重新打开。 */
+  async function openClosed(input: unknown): Promise<BoardViewResponse> {
+    const id = validId(input)
+    if (!id || !orcaSessionIdPattern.test(id)) return { ok: false, error: '无效的会话 ID' }
+    if (openingClosed.has(id)) return { ok: false, error: '正在打开该会话' }
+    openingClosed.add(id)
+    try {
+      const { sessions } = await closedSessions.read(id)
+      const session = sessions.find((item) => item.id === id)
+      if (!session) return { ok: false, error: '会话已打开、已归档或状态无法核实，请刷新列表' }
+      await openWorkspace(session.workspaceId)
+      const latest = await closedSessions.read(id)
+      if (!latest.sessions.some((item) => item.id === id && item.workspaceId === session.workspaceId)) {
+        return { ok: false, error: '会话状态刚刚变化，请刷新列表' }
+      }
+      await (options.sessionRevealer ?? revealSession)(id)
+      return { ok: true, id, kind: 'session', message: `已在 Orca 中打开：会话 · ${short(session.title, 22)}` }
+    } catch (error) {
+      return { ok: false, error: `打开会话失败：${errorText(error)}` }
+    } finally {
+      openingClosed.delete(id)
     }
   }
 
@@ -472,6 +566,8 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
     view,
     openItem,
     dismiss,
+    listClosed,
+    openClosed,
     dispose() {
       disposed = true
     },

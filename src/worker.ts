@@ -1,5 +1,6 @@
 // The plugin's worker. Orca starts it on the panel's first request; it rebuilds the
-// board from the local Orca CLI (read-only) and keeps only closing records in orca.storage.
+// board from the local Orca CLI and keeps only board dismissals in orca.storage.
+// Closed-session requests read local Orca/Codex stores and can reveal an existing tab.
 import type { OrcaWorkerApi } from 'orca/worker'
 import { createBoardService, type BoardService, type BoardServiceOptions } from './service.ts'
 
@@ -14,6 +15,8 @@ export function activateWith(orca: OrcaWorkerApi, overrides: WorkerOverrides = {
   orca.panels.handle('board.view', async (input) => active.view(input))
   orca.panels.handle('board.openItem', async (input) => active.openItem(input))
   orca.panels.handle('board.dismiss', async (input) => active.dismiss(input))
+  orca.panels.handle('board.closed.list', async () => active.listClosed())
+  orca.panels.handle('board.closed.open', async (input) => active.openClosed(input))
   return active
 }
 

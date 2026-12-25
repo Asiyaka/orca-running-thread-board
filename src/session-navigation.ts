@@ -10,6 +10,9 @@ import { homedir } from 'node:os'
 import { isAbsolute, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 
+/** Orca 结构化会话 ID 的校验规则，历史列表和定位入口共用。 */
+export const orcaSessionIdPattern = /^[A-Za-z0-9_-]{1,200}$/
+
 /** 查找当前配置的本机运行时；显式 profile 不存在时不能误连默认 profile。 */
 export function runtimeMetadataPaths(
   env: NodeJS.ProcessEnv = process.env,
@@ -46,7 +49,7 @@ export async function revealSession(sessionId: string, options: {
   timeoutMs?: number
   platform?: NodeJS.Platform
 } = {}): Promise<void> {
-  if (!/^[A-Za-z0-9_-]{1,200}$/.test(sessionId)) throw new Error('Orca 会话 ID 无效')
+  if (!orcaSessionIdPattern.test(sessionId)) throw new Error('Orca 会话 ID 无效')
   let metadata: any
   for (const path of options.metadataPaths ?? runtimeMetadataPaths()) {
     try {

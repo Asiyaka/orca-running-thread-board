@@ -65,7 +65,9 @@ test('worker registers board handlers and answers get/view/dismiss through them'
     log: () => {},
   })
 
-  assert.deepEqual([...handlers.keys()].sort(), ['board.dismiss', 'board.get', 'board.openItem', 'board.view'])
+  assert.deepEqual([...handlers.keys()].sort(), [
+    'board.closed.list', 'board.closed.open', 'board.dismiss', 'board.get', 'board.openItem', 'board.view',
+  ])
   const get = handlers.get('board.get')!
   const view = handlers.get('board.view')!
   const openItem = handlers.get('board.openItem')!
