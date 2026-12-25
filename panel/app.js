@@ -112,7 +112,7 @@ function isLiveNode(node) {
 function filterRoots(roots) {
   const visit = (node) => {
     const kids = (node.children || []).map(visit).filter(Boolean)
-    if (isLiveNode(node) || kids.length > 0) return { ...node, children: kids }
+    if (kids.length > 0 || (node.kind !== 'pseudo' && isLiveNode(node))) return { ...node, children: kids }
     return null
   }
   return (roots || []).map(visit).filter(Boolean)
@@ -123,9 +123,12 @@ function displayedRoots() {
   return state.filterActive ? filterRoots(roots) : roots
 }
 
+/** 遍历可见任务树。状态分组按会话和 Worker 各自的状态计数，容器不计入。 */
 function count(node) {
-  const out = { liveSessions: 0, runningWorkers: 0, queuedWorkers: 0, waiting: 0, waitingExternal: 0 }
+  const out = { liveSessions: 0, runningWorkers: 0, queuedWorkers: 0, waiting: 0, waitingExternal: 0, working: 0 }
   walk(node, (n) => {
+    if (n.kind !== 'session' && n.kind !== 'worker') return
+    if (n.status === 'working') out.working += 1
     if (n.kind === 'session' && n.status !== 'done') out.liveSessions += 1
     if (n.kind === 'worker') {
       if (n.status === 'queued') out.queuedWorkers += 1
@@ -236,16 +239,9 @@ function subHtml(node) {
   }
   if (node.kind === 'pseudo') {
     const ps = count(node)
-    // Workspace groups summarize their own subtree so users can scan folders quickly.
-    if (node.id !== 'pseudo:workspaces') {
-      const parts = []
-      if (ps.liveSessions > 0) parts.push(`${ps.liveSessions} 个会话`)
-      if (ps.runningWorkers > 0) parts.push(`${ps.runningWorkers} Worker 运行`)
-      if (ps.waiting > 0) parts.push(`${ps.waiting} 等你处理`)
-      if (ps.waitingExternal > 0) parts.push(`${ps.waitingExternal} 等待中`)
-      return parts.join(' · ') || '全部任务已完成'
-    }
-    return ps.liveSessions > 0 ? `${ps.liveSessions} 个会话在跑 · 普通 workspace 会话` : '全部会话已完成'
+    const summary = `运行中 ${ps.working} · 等待中 ${ps.waitingExternal} · 等你处理 ${ps.waiting}`
+    const path = node.where ? `<div class="workspace-path" title="${esc(node.where)}">${esc(node.where)}</div>` : ''
+    return `<div class="workspace-summary">${summary}</div>${path}`
   }
   return ''
 }
@@ -292,7 +288,7 @@ function nodeHtml(node) {
     `<div class="${rowCls}" data-row="${esc(node.id)}">` +
       chev + icon(node) +
       `<div class="label"><div class="name" title="${esc(node.name)}">${esc(node.name)}</div><div class="sub">${subHtml(node)}</div></div>` +
-      `<div class="meta"><div class="meta-top">${pill(node.status)}${timeHtml}</div>${actions}</div>` +
+      (node.kind === 'pseudo' ? '' : `<div class="meta"><div class="meta-top">${pill(node.status)}${timeHtml}</div>${actions}</div>`) +
     '</div>' + kidsHtml + '</div>'
 }
 

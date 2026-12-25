@@ -333,6 +333,7 @@ test('board.view opens bots, bot sessions, direct sessions and workers; failures
     orca: fakeOrca(storage, host),
     collector: scriptedCollector([observation]),
     opener,
+    sessionRevealer: async (sessionId) => { opener.calls.push({ kind: 'session', params: { sessionId } }) },
     now: () => now,
     ttlMs: 0,
     log: () => {},
@@ -361,11 +362,11 @@ test('board.view opens bots, bot sessions, direct sessions and workers; failures
   assert.ok((workerView.message ?? '').includes('Worker 终端'))
   assert.deepEqual(host.calls.at(-1), { method: 'terminal.focus', params: { terminalId: 'term_w1' } })
 
-  // Direct workspace session opens through host workspace.open.
+  // 同项目内要传入直接会话 ID，打开项目无法切换到对应的会话标签页。
   const directView = await service.view({ id: 'session:direct-1' })
   assert.equal(directView.ok, true)
   assert.ok((directView.message ?? '').includes('会话 · 排查回调'))
-  assert.deepEqual(host.calls.at(-1), { method: 'workspace.open', params: { workspaceId: 'folder:direct' } })
+  assert.deepEqual(opener.calls.at(-1), { kind: 'session', params: { sessionId: 'direct-1' } })
 
   // Invalid / missing targets.
   const missing = await service.view({ id: 'worker:missing' })
@@ -375,6 +376,42 @@ test('board.view opens bots, bot sessions, direct sessions and workers; failures
   assert.equal(invalid.ok, false)
   const pseudo = await service.view({ id: 'pseudo:workspaces' })
   assert.equal(pseudo.ok, false)
+})
+
+test('same-workspace views select each direct session and do not mask a failed selection with workspace success', async () => {
+  const targets: string[] = []
+  const host = fakeHost()
+  const opener = fakeOpener()
+  const service = createBoardService({
+    orca: fakeOrca(fakeStorage(), host),
+    collector: scriptedCollector([makeObservation({
+      // 三个会话共用一个项目，模拟项目已打开时连续查看不同会话。
+      sessions: ['first', 'second', 'gone'].map((id) => observedSession(id, {
+        botId: null, botName: null, chatId: null, isDirect: true, worktreeId: 'folder:shared',
+      })),
+    })]),
+    opener,
+    sessionRevealer: async (id) => {
+      targets.push(id)
+      if (id === 'gone') throw new Error('会话已删除')
+    },
+    log: () => {},
+  })
+  try {
+    assert.equal((await service.view({ id: 'session:first' })).ok, true)
+    assert.equal((await service.view({ id: 'session:second' })).ok, true)
+    const failed = await service.view({ id: 'session:gone' })
+    assert.equal(failed.ok, false)
+    assert.ok(failed.error?.includes('会话已删除'))
+    assert.deepEqual(targets, ['first', 'second', 'gone'])
+    // 精确定位失败不能用 workspace.open 的成功覆盖，否则会重现误导性成功提示。
+    assert.deepEqual(host.calls, ['first', 'second', 'gone'].map(() => ({
+      method: 'workspace.open', params: { workspaceId: 'folder:shared' },
+    })))
+    assert.deepEqual(opener.calls, [])
+  } finally {
+    service.dispose()
+  }
 })
 
 test('board.openItem opens the corresponding session and the Orca sidebar item deep link', async () => {

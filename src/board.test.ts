@@ -277,25 +277,30 @@ test('direct workspace sessions live under the collapsible pseudo root', () => {
   assert.deepEqual(sim.close('session:direct-1', T0 + 4_000).roots, [])
 })
 
-test('multiple direct workspaces get collapsible groups with session hierarchy intact', () => {
-  const snapshot = simulate().refresh(makeObservation({
+test('同名工作区按 ID 分组并显示实际路径，关闭最后一个会话后移除空组', () => {
+  const sim = simulate()
+  const snapshot = sim.refresh(makeObservation({
     sessions: [
       observedSession('direct-a', {
-        botId: null, botName: null, isDirect: true, workspace: '项目 A', worktreeId: 'folder:a',
-        where: 'workspace · 项目 A', name: 'hi', status: 'working',
+        botId: null, botName: null, isDirect: true, workspace: '项目', worktreeId: 'folder:a',
+        workspacePath: 'C:\\team-a\\项目', name: 'hi', status: 'working',
       }),
       observedSession('direct-b', {
-        botId: null, botName: null, isDirect: true, workspace: '项目 B', worktreeId: 'folder:b',
-        where: 'workspace · 项目 B', name: 'hi', status: 'waiting', waitNote: '等你处理',
+        botId: null, botName: null, isDirect: true, workspace: '项目', worktreeId: 'folder:b',
+        workspacePath: 'D:\\team-b\\项目', name: 'hi', status: 'waiting', waitNote: '等你处理',
       }),
     ],
   }), T0)
   const pseudo = mustFind(snapshot, 'pseudo:workspaces')
-  assert.deepEqual(pseudo.children.map((node) => node.name), ['项目 A', '项目 B'])
+  assert.deepEqual(pseudo.children.map((node) => [node.name, node.where]), [
+    ['项目', 'C:\\team-a\\项目'], ['项目', 'D:\\team-b\\项目'],
+  ])
   assert.equal(pseudo.children[0].children[0].id, 'session:direct-a')
   assert.equal(pseudo.children[1].children[0].id, 'session:direct-b')
   assert.equal(pseudo.children[1].status, 'working')
   assert.equal(snapshot.stats.waiting, 1)
+  const remaining = sim.close('session:direct-a', T0 + 1)
+  assert.deepEqual(remaining.roots[0].children.map((node) => node.id), [pseudo.children[1].id])
 })
 
 test('session agent/model labels follow the observation and skip empty parts', () => {

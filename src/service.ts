@@ -1,5 +1,5 @@
-// The board service: rebuilds the board from the collector with a short single-flight cache, keeps
-// the user's closing records in storage, and answers board.get / board.view / board.dismiss.
+// 看板服务：收集数据并维护短期缓存、关闭记录，处理 board.get / view / dismiss / openItem。
+// view 会切换 Orca 的会话、工作区或终端；数据收集与关闭记录不改变真实任务状态。
 import {
   buildBoard,
   buildSnapshot,
@@ -20,6 +20,7 @@ import {
 import type { Collector } from './collector.ts'
 import { createLiveCollector } from './collector.ts'
 import { WORKER_CACHE_KEY } from './worker-history.ts'
+import { revealSession } from './session-navigation.ts'
 import {
   createOrcaCliClient,
   isSafeWorktreeId,
@@ -59,6 +60,8 @@ export type BoardServiceOptions = {
   orca: OrcaHostLike
   collector?: Collector
   opener?: BoardOpener
+  /** 精确定位已有的直接工作区会话；测试注入替身以免操作真实 Orca。 */
+  sessionRevealer?: (sessionId: string) => Promise<void>
   cli?: OrcaCli
   now?: () => number
   ttlMs?: number
@@ -293,6 +296,7 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
     }
   }
 
+  /** 按节点类型定位真实对象；会话必须携带会话 ID，单独打开项目不能代表已定位。 */
   async function view(input: unknown): Promise<BoardViewResponse> {
     const id = validId(input)
     if (!id) return { ok: false, error: '无效的节点 ID' }
@@ -329,15 +333,16 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
           }
         }
       }
-      if (node.worktreeId) {
-        try {
-          await openWorkspace(node.worktreeId)
-          return { ok: true, id, kind: 'session', message }
-        } catch (error) {
-          return { ok: false, error: `打开会话失败：${errorText(error)}` }
-        }
+      // 直接会话的 ID 保存在节点主键中，chatId 只用于 Bot；同项目多个会话不能
+      // 回退 workspace.open，否则仍停留在原标签页，却向用户报告“已打开会话”。
+      try {
+        // reveal 激活所属项目内的标签页；跨项目时需先显示项目，再精确选中会话。
+        if (node.worktreeId) await openWorkspace(node.worktreeId)
+        await (options.sessionRevealer ?? revealSession)(node.id.slice('session:'.length))
+        return { ok: true, id, kind: 'session', message }
+      } catch (error) {
+        return { ok: false, error: `打开会话失败：${errorText(error)}` }
       }
-      return { ok: false, error: '该会话没有可打开的目标（缺少 chat / 工作区信息）' }
     }
 
     // Worker: prefer its own terminal, then its workspace, then its parent session's target.
@@ -370,7 +375,16 @@ export function createBoardService(options: BoardServiceOptions): BoardService {
             lastFailure = lastFailure ?? errorText(error)
           }
         }
-        if (parent.worktreeId) {
+        if (!parent.botName) {
+          // Worker 没有可打开的自身目标时，也要精确定位父会话而非项目当前会话。
+          try {
+            if (parent.worktreeId) await openWorkspace(parent.worktreeId)
+            await (options.sessionRevealer ?? revealSession)(parent.id.slice('session:'.length))
+            return { ok: true, id, kind: 'worker', message: `已在 Orca 中打开：会话 · ${short(parent.name, 22)}` }
+          } catch (error) {
+            lastFailure = lastFailure ?? errorText(error)
+          }
+        } else if (parent.worktreeId) {
           try {
             await openWorkspace(parent.worktreeId)
             return { ok: true, id, kind: 'worker', message: `已在 Orca 中打开：会话工作区 · ${short(parent.name, 22)}` }

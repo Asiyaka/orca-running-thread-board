@@ -17,7 +17,7 @@ export type BoardViewNode = {
   waitNote?: string | null
   /** Open Orca item shown in waitNote (click to open its session and sidebar item). */
   waitItem?: WaitItemTarget | null
-  /** Session location: Home Chat / 群聊 · … / workspace · … */
+  /** 会话的位置说明，或用于区分同名工作区分组的本地路径。 */
   where?: string | null
   /** Session/Worker agent label: `<provider> · <model>`, `<provider>` or `<model>` */
   agent?: string | null

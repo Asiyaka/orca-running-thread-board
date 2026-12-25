@@ -24,16 +24,11 @@ import {
 
 export const PSEUDO_ROOT_ID = 'pseudo:workspaces'
 
-// Direct sessions are grouped by workspace and worktree. The worktree id keeps two
-// same-name folders distinct when Orca does not expose a filesystem path.
+/** 优先使用 Orca 的工作区 ID，避免显示名称变化时丢失折叠状态。 */
 function directWorkspaceKey(session: ObservedSession | undefined): string {
-  const workspace = session?.workspace?.trim() || '工作区'
-  return `${workspace}\u0000${session?.worktreeId ?? ''}`
-}
-
-function directWorkspaceName(session: ObservedSession | undefined, duplicateName: boolean): string {
-  const workspace = session?.workspace?.trim() || '工作区'
-  return duplicateName && session?.worktreeId ? `${workspace} · ${session.worktreeId}` : workspace
+  if (session?.worktreeId) return `id:${session.worktreeId}`
+  if (session?.workspacePath) return `path:${session.workspacePath}`
+  return `name:${session?.workspace?.trim() || '工作区'}`
 }
 
 export type BoardNode = {
@@ -168,27 +163,44 @@ export function buildBoard(
   const directGroups = new Map<string, ObservedSession>()
   const seenDirectSessions = new Set<string>()
   for (const session of observation.sessions) {
-    if (!session.isDirect || seenDirectSessions.has(session.orcaSessionId)) continue
+    if (session.botId || seenDirectSessions.has(session.orcaSessionId)) continue
     seenDirectSessions.add(session.orcaSessionId)
     directGroups.set(directWorkspaceKey(session), session)
   }
   const groupedDirectWorkspaces = directGroups.size > 1
   const workspaceNameCounts = new Map<string, number>()
+  const projectWorkspaceCounts = new Map<string, number>()
   for (const session of directGroups.values()) {
-    const name = directWorkspaceName(session, false)
+    const name = session.workspace?.trim() || '工作区'
     workspaceNameCounts.set(name, (workspaceNameCounts.get(name) ?? 0) + 1)
+    if (session.project) {
+      const { id } = session.project
+      projectWorkspaceCounts.set(id, (projectWorkspaceCounts.get(id) ?? 0) + 1)
+    }
   }
 
   const ensureRoot = (session: ObservedSession | undefined): string => {
     if (!session?.botId) {
       nodes[PSEUDO_ROOT_ID] ??= makeNode({ id: PSEUDO_ROOT_ID, kind: 'pseudo', name: '直接工作区（非 Bot）' })
-      if (groupedDirectWorkspaces) {
-        const id = `pseudo:workspace:${encodeURIComponent(directWorkspaceKey(session))}`
+      const key = directWorkspaceKey(session)
+      const workspace = directGroups.get(key) ?? session
+      const name = workspace?.workspace?.trim() || '工作区'
+      const project = workspace?.project
+      let parentId = PSEUDO_ROOT_ID
+      // 只有一个且与项目同名的工作区沿用原来的紧凑布局，避免连续两行显示同一个名称。
+      if (project && (project.name !== name || (projectWorkspaceCounts.get(project.id) ?? 0) > 1)) {
+        parentId = `pseudo:project:${encodeURIComponent(project.id)}`
+        nodes[parentId] ??= makeNode({ id: parentId, kind: 'pseudo', parentId: PSEUDO_ROOT_ID, name: project.name })
+      }
+      if (groupedDirectWorkspaces || parentId !== PSEUDO_ROOT_ID) {
+        const id = `pseudo:workspace:${encodeURIComponent(key)}`
         if (!nodes[id]) {
-          const plainName = directWorkspaceName(session, false)
+          // 同名时优先展示实际路径，工作区资料缺失时用 ID 保留区分线索。
+          const where = (workspaceNameCounts.get(name) ?? 0) > 1
+            ? workspace?.workspacePath ?? workspace?.worktreeId ?? null
+            : null
           nodes[id] = makeNode({
-            id, kind: 'pseudo', parentId: PSEUDO_ROOT_ID,
-            name: directWorkspaceName(session, (workspaceNameCounts.get(plainName) ?? 0) > 1),
+            id, kind: 'pseudo', parentId, name, where,
           })
         }
         return id
@@ -322,7 +334,9 @@ export function buildBoard(
   const children = childrenOf(board)
   for (const root of Object.values(board.nodes)) {
     if (root.kind !== 'bot' && root.kind !== 'pseudo') continue
+    // 只从真实任务推导容器状态和时间，避免未计算的分组影响根节点排序。
     const descendants = subtreeOf(children, root.id).slice(1).map((id) => board.nodes[id])
+      .filter((node) => node.kind === 'session' || node.kind === 'worker')
     root.createdAt = Math.min(...descendants.map((node) => node.createdAt))
     if (descendants.some((node) => node.status !== 'done')) {
       root.status = 'working'
@@ -466,14 +480,16 @@ export function buildSnapshot(board: Board, dismissals: Dismissals, now: number)
       name: node.name,
       status: node.status,
       waitNote: isWaitingFamily(node.status) ? node.waitNote : null,
-      where: node.kind === 'session' ? node.where : null,
+      where: node.where,
       agent: isRoot ? null : node.agentLabel,
       createdAt: node.createdAt,
       startedAt: showTimer ? node.startedAt : null,
       durationSec: isDone ? node.durationSec : null,
       canView: node.kind !== 'pseudo',
       canDismiss: node.kind !== 'pseudo',
-      children: visibleChildren(node.id).map(toView),
+      // 最后一个会话被关闭后，空的工作区分组随之从快照移除。
+      children: visibleChildren(node.id).map(toView)
+        .filter((child) => child.kind !== 'pseudo' || child.children.length > 0),
     }
     if (isWaitingFamily(node.status) && node.kind === 'session' && node.waitItem) view.waitItem = node.waitItem
     if (node.kind === 'bot') {
@@ -486,10 +502,10 @@ export function buildSnapshot(board: Board, dismissals: Dismissals, now: number)
   const roots = Object.values(board.nodes)
     .filter((node) => (node.kind === 'bot' || node.kind === 'pseudo')
       && !node.parentId
-      && !dismissals[node.id]
-      && visibleChildren(node.id).length > 0)
+      && !dismissals[node.id])
     .sort(compareNodes)
     .map(toView)
+    .filter((node) => node.children.length > 0)
 
   const stats: BoardStats = { liveSessions: 0, runningWorkers: 0, queuedWorkers: 0, waiting: 0, waitingExternal: 0 }
   const walk = (node: BoardViewNode): void => {

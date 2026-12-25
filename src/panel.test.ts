@@ -52,6 +52,25 @@ function loadPanel() {
   return { context, els, listeners, requests }
 }
 
+test('工作区只计入真实会话及各层 Worker，并转义路径', () => {
+  const { context } = loadPanel()
+  const summary = vm.runInContext(`
+    const group = {
+      kind: 'pseudo', status: 'working', where: '/qa/<case>&', children: [
+        { kind: 'session', status: 'working', children: [
+          { kind: 'worker', status: 'working', children: [{ kind: 'worker', status: 'waiting' }] },
+          { kind: 'worker', status: 'queued' },
+        ] },
+        { kind: 'session', status: 'waiting_external' },
+        { kind: 'session', status: 'done' },
+      ],
+    }
+    subHtml(group)
+  `, context)
+  assert.ok(summary.includes('运行中 2 · 等待中 1 · 等你处理 1'))
+  assert.ok(summary.includes('title="/qa/&lt;case&gt;&amp;"'))
+})
+
 test('panel renders a close button for every dismissible status and keeps pseudo non-dismissible', () => {
   const { context } = loadPanel()
   const result = vm.runInContext(`(() => {

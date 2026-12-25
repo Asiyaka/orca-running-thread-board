@@ -28,7 +28,7 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
 - **Bot**（根）：只显示当前有会话或 Worker 可展示的 Bot；头像取名称首字，使用统一的靛紫类型色。
 - **会话**（第二层）：Bot 的 chat 线程 / `orcaSessionId`，或直接工作区里的普通 agent 会话；行副标题显示会话的 agent 与模型，例如 `会话 · pi · easyrouter-agent/deepseek-v4.1-flash`（位置作为尾部信息保留，通用空位置会省略）。
 - **Worker**（第三层，可递归）：该会话派生的 Orca orchestration Worker；Worker 再派生的子 Worker 继续嵌套；行副标题为 `Worker · <provider> · <model>`。
-- **直接工作区（非 Bot）**：不属于任何可证明 Bot 的会话收在一个默认折叠的伪根 `pseudo:workspaces` 下。
+- **直接工作区（非 Bot）**：会话收在默认折叠的「直接工作区」下。同一 Git 项目的工作区归在项目名下，例如 `jira-bug-extension → main → 会话`。项目只有一个同名工作区时省去重复的项目层。
 
 不包含：agent 内部子代理（例如 Claude Code Task 工具）、其他机器 / 配对服务器、远程主机。
 
@@ -74,7 +74,8 @@ orca plugin install iamroma/orca-running-thread-board          # 安装最新 vX
 - **查看**：在 Orca 中聚焦真实对象。
   - Bot：`orca bot chats open <homeChatId> --bot <name> --focus`。
   - Bot 会话：打开对应 bot chat；失败时回退到工作区。
-  - Worker / 直接工作区会话：优先 `terminal.focus` / `workspace.open` 宿主 API，再回退 `orca worktree activate --worktree id:<worktreeId>`；失败会以 toast 给出可读原因，不会崩溃。
+  - 直接工作区会话：先显示项目，再通过本机 IPC 的 `agentSession.reveal` 恢复会话标签页；查询匹配会话 ID 的标签页并调用 `session.tabs.activate`，同项目内也会切换到指定会话。仅连接本机命名管道 / Unix socket，不发送消息或启动 Agent。此处使用 Orca 内部协议；版本不支持或会话已删除时明确报错，不将打开项目当成定位成功。
+  - Worker：优先 `terminal.focus` / `workspace.open` 宿主 API，再回退 `orca worktree activate --worktree id:<worktreeId>`；无自身目标时定位父会话，失败会以 toast 给出可读原因。
   - 活跃行悬停 / 聚焦时显示，已完成行常显；点击成功会闪烁该行。
 - **Item #N 跳转**：等待备注里的 `Item #N`（「等你处理 Item #199」/「等待中 Item #199」）是可点击链接；点击后先跳转到对应会话，再通过 Orca 深链 `orca://bot/<botId>?botItem=<N>` 在右侧栏打开对应 Item 事项。Bot 侧会话同时保留「查看」按钮。
 - **关闭**：Bot 根、会话、Worker 无论处于运行中 / 等你处理 / 等待中 / 排队中 / 已完成，都显示关闭按钮（活跃 / 等待行悬停或聚焦时显示，已完成行常显）；点击立即把该节点整棵子树从看板隐藏，**不影响 Orca 真实任务**；关闭记录持久化，重启后仍有效。「直接工作区（非 Bot）」伪根是容器，仍不可关闭。

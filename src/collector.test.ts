@@ -310,6 +310,30 @@ test('group chat member and folder/workspace mapping caveats stay best-effort', 
   assert.equal(orphan.name, '无聊天记录')
 })
 
+test('Git 项目按仓库 ID 分组，项目下保留各工作区的会话', () => {
+  const now = 2_500_000
+  // 两个项目都有 main；第一个项目的 test 模拟 worktree ps 暂时缺少记录。
+  const observation = buildObservation({
+    now, bots: [], chats: [], workers: [],
+    agents: [
+      agent({ orcaSessionId: 'jira-main', state: 'working', workspace: 'main', worktreeId: 'jira::C:/jira' }),
+      agent({ orcaSessionId: 'jira-test', state: 'working', workspace: 'test', worktreeId: 'jira::C:/jira-test', repo: 'jira-bug-extension' }),
+      agent({ orcaSessionId: 'other-main', state: 'working', workspace: 'main', worktreeId: 'other::C:/other' }),
+    ],
+    worktrees: [
+      { worktreeId: 'jira::C:/jira', repoId: 'jira', repo: 'jira-bug-extension', workspaceKind: 'git' },
+      { worktreeId: 'other::C:/other', repoId: 'other', repo: 'other', workspaceKind: 'git' },
+    ],
+  })
+  const projects = snapshotOf(observation, now).roots[0].children
+  const jira = projects.find((node) => node.name === 'jira-bug-extension')
+  assert.ok(jira)
+  assert.deepEqual(jira.children.map((node) => [node.name, node.children[0].id]), [
+    ['main', 'session:jira-main'], ['test', 'session:jira-test'],
+  ])
+  assert.equal(projects.find((node) => node.name === 'other')?.children[0].children[0].id, 'session:other-main')
+})
+
 test('finished workers with known lineage are reported with their real times and agent', () => {
   const observation = buildObservation({
     now: Date.parse('2026-12-22T06:00:00Z'),
@@ -381,7 +405,9 @@ test('sessions normalize provider/model for bot chats, direct sessions and synth
     bots: [BOT_DEV, BOT_QA],
     chats: CHATS,
     agents,
-    worktrees: WORKTREES,
+    worktrees: WORKTREES.map((entry) => entry.worktreeId === 'folder:direct'
+      ? { ...entry, path: 'C:\\work\\direct-ws' }
+      : entry),
     workers,
     dispatches: {
       task_qa: dispatch({ id: 'ctx_qa', task_id: 'task_qa', run_id: 'run_qa', creator_orca_session_id: 'sess-done-creator', assignee_orca_session_id: 'assignee-qa' }),
@@ -410,6 +436,7 @@ test('sessions normalize provider/model for bot chats, direct sessions and synth
   assert.ok(direct)
   assert.equal(direct.agent, 'claude')
   assert.equal(direct.model, 'claude-opus-5-5')
+  assert.equal(direct.workspacePath, 'C:\\work\\direct-ws')
 
   const opencode = observation.sessions.find((session) => session.orcaSessionId === 'sess-opencode')
   assert.ok(opencode)

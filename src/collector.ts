@@ -77,6 +77,10 @@ export type ObservedSession = {
   agent: string | null
   model: string | null
   workspace: string | null
+  /** Orca 仓库信息，用于把同一项目的不同工作区归到一起。目录工作区不需要这一层。 */
+  project?: { id: string; name: string } | null
+  /** `worktree ps` 返回的实际目录，旧版或暂时缺少工作区记录时为空。 */
+  workspacePath?: string | null
   worktreeId: string | null
   botId: string | null
   botName: string | null
@@ -485,7 +489,15 @@ export function buildObservation(input: ObservationInput): Observation {
   }
 
   const describeSession = (sessionId: string, agent?: RawAgent): ObservedSession => {
-    const worktree = agent?.worktreeId ? worktrees.get(String(agent.worktreeId)) : undefined
+    const worktreeId = str(agent?.worktreeId)
+    const worktree = worktreeId ? worktrees.get(worktreeId) : undefined
+    const repoName = str(worktree?.repo) ?? str(agent?.repo)
+    // 工作区列表暂不可用时，Git 工作区 ID 的 `repoId::path` 前缀仍可区分同名项目。
+    const repoId = str(worktree?.repoId) ?? str(agent?.repoId)
+      ?? (worktreeId?.includes('::') ? worktreeId.split('::', 1)[0] : null)
+    const project = repoId && repoName && worktree?.workspaceKind !== 'folder'
+      ? { id: repoId, name: repoName }
+      : null
     const needItems = needsYouByChat.get(sessionId) ?? []
     const waitingItems = waitingByChat.get(sessionId) ?? []
     const inProgressItems = inProgressByChat.get(sessionId) ?? []
@@ -581,6 +593,8 @@ export function buildObservation(input: ObservationInput): Observation {
       agent: agentName,
       model: modelName,
       workspace,
+      project,
+      workspacePath: str(worktree?.path),
       worktreeId: str(agent?.worktreeId) ?? str(worktree?.worktreeId),
       botId: bot?.id ?? null,
       botName: bot?.name ?? null,
